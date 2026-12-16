@@ -1,6 +1,6 @@
 <#PSScriptInfo
 
-.VERSION 6.0.0
+.VERSION 6.1.0
 
 .GUID 3d49185d-e43b-4ad0-8b87-78629275d00f
 
@@ -25,7 +25,7 @@
 .EXTERNALSCRIPTDEPENDENCIES
 
 .RELEASENOTES
-Updates Graph and SharePoint baselines, corrects delegated permissions, separates investigator login from the target mailbox and adds offline case handoff assignment and acceptance.
+Validates service identity, reports evidence gaps, retries read-only windows and supports optional two-person account status approval.
 
 .PRIVATEDATA
 
@@ -112,9 +112,9 @@ Updates Graph and SharePoint baselines, corrects delegated permissions, separate
     .\M365-IR-Console.ps1 -OfflineSelfTest
 
 .NOTES
-    Version: 6.0.0
+    Version: 6.1.0
     Target runtime: PowerShell 7.6+
-    Tested runtime: PowerShell 7.6.4
+    Tested runtime: PowerShell 7.7.0
     License: MIT
 
 .LINK
@@ -128,6 +128,7 @@ param(
     [ValidateRange(1, 90)]
     [int]$Days = 10,
     [string]$OutputRoot,
+    [string]$SignInPolicyPath,
     [ValidateSet('Audit', 'Live')]
     [string]$Mode = 'Audit',
     [switch]$InstallMissingModules,
@@ -152,7 +153,7 @@ Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'Continue'
 
-$script:IRVersion = [version]'6.0.0'
+$script:IRVersion = [version]'6.1.0'
 $script:IRMinimumPowerShell = [version]'7.6.0'
 $script:IRScriptPath = $PSCommandPath
 $script:IRModuleCatalog = [ordered]@{
@@ -244,6 +245,15 @@ if ($outputRootWasDefault) {
 $script:IR = [ordered]@{
     Version = $script:IRVersion
     Runtime = $PSVersionTable.PSVersion
+    SignInPolicy = if ($PSBoundParameters.ContainsKey('SignInPolicyPath')) {
+        $policy = Get-Content -LiteralPath $SignInPolicyPath -Raw -ErrorAction Stop | ConvertFrom-Json -DateKind String -ErrorAction Stop
+        if (-not $policy) { throw 'An empty sign-in approval policy is invalid.' }
+        $policy
+    }
+    Windows = [System.Collections.Generic.List[object]]::new()
+    Recovery = @{}
+    Retries = 0
+    CaseTenant = $null
     RequestedTenantId = $TenantId
     TenantId = $TenantId
     TenantSelectionValidated = [string]::IsNullOrWhiteSpace($TenantId)
@@ -737,6 +747,9 @@ function Initialize-IRCase {
             $script:IR.LastActionHash = ('0' * 64)
             $script:IR.Results.Clear()
         }
+        $script:IR.Windows.Clear()
+        $script:IR.Recovery.Clear()
+        $script:IR.CaseTenant = $null
         $script:IR.CaseId = $safeCaseId
         $script:IR.CasePath = $casePath
         $script:IR.Investigator = Get-IRInvestigator
@@ -1289,6 +1302,75 @@ function Set-IRMode {
     return $script:IR.Mode
 }
 
+function Get-IRServiceIdentity {
+    [CmdletBinding()]
+    param()
+
+    $sessions = @()
+    if ($script:IR.Connections.Exchange -or $script:IR.Connections.Purview) {
+        try { $sessions = @(Get-ConnectionInformation -ErrorAction Stop | Where-Object State -eq 'Connected') }
+        catch { Write-Verbose 'Exchange session identity is unavailable.' }
+    }
+    foreach ($service in 'Graph','Exchange','Purview','Teams','SharePoint') {
+        if (-not $script:IR.Connections[$service]) { continue }
+        $rows = @()
+        $permission = 'Service roles not verified'
+        if ($service -eq 'Graph') {
+            try { $rows = @(Get-MgContext -ErrorAction Stop) }
+            catch { Write-Verbose 'Graph session identity is unavailable.' }
+        }
+        elseif ($service -in 'Exchange','Purview') {
+            $rows = @($sessions | Where-Object {
+                $purview = (Get-IRProperty $_ IsEopSession) -eq $true -or
+                    [string](Get-IRProperty $_ ConnectionUri) -like '*compliance.protection.outlook.com*'
+                $purview -eq ($service -eq 'Purview')
+            })
+        }
+        if ($rows.Count -eq 0) { $rows = @([pscustomobject]@{}) }
+        foreach ($row in $rows) {
+            $tenant = [guid]::Empty
+            $valid = [guid]::TryParse([string](Get-IRProperty $row TenantId), [ref]$tenant) -and $tenant -ne [guid]::Empty
+            $account = [string](Get-IRProperty $row UserPrincipalName)
+            if ($service -eq 'Graph') {
+                $account = [string](Get-IRProperty $row Account)
+                $permission = 'Graph scopes ' + (@(Get-IRProperty $row Scopes) -join ', ')
+                if ((Get-IRProperty $row AuthType) -ne 'Delegated') { $valid = $false }
+            }
+            if (Get-IRProperty $row DelegatedOrganization) { $valid = $false }
+            [pscustomobject]@{
+                Service = $service
+                TenantId = if ($valid) { $tenant.ToString() } else { '' }
+                Operator = $account.Trim()
+                Permissions = $permission
+                Status = if ($valid -and -not [string]::IsNullOrWhiteSpace($account)) { 'Resolved' } else { 'Unresolved' }
+            }
+        }
+    }
+}
+
+function Assert-IRLiveIdentity {
+    param([object[]]$Sessions = @(Get-IRServiceIdentity))
+
+    $active = @($Sessions | Where-Object Service -in 'Graph','Exchange','Purview')
+    if (-not $active.Count -or @($active | Where-Object Status -ne 'Resolved').Count) {
+        throw 'Live changes require a resolved tenant and operator for every connected write service.'
+    }
+    $tenants = @($active.TenantId | Sort-Object -Unique)
+    $accounts = @($active.Operator | Sort-Object -Unique)
+    if ($tenants.Count -ne 1 -or $accounts.Count -ne 1) {
+        throw 'Tenant or operator mismatch across active sessions. Disconnect and reconnect before continuing.'
+    }
+    $expected = [guid]::Empty
+    if ($script:IR.TenantId -and (-not [guid]::TryParse($script:IR.TenantId, [ref]$expected) -or
+        $expected.ToString() -ne $tenants[0])) {
+        throw 'The configured tenant is unresolved or differs from the current service. Validate the tenant GUID first.'
+    }
+    if ($script:IR.CaseTenant -and $script:IR.CaseTenant -ne $tenants[0]) {
+        throw 'The active tenant differs from the tenant bound to this case.'
+    }
+    return [pscustomobject]@{ TenantId = $tenants[0]; Operator = $accounts[0] }
+}
+
 function Invoke-IRChange {
     [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
     param(
@@ -1297,6 +1379,7 @@ function Invoke-IRChange {
         [Parameter(Mandatory)][scriptblock]$Operation,
         [ValidateSet('Low', 'Medium', 'High', 'Critical')]
         [string]$Impact = 'High',
+        [scriptblock]$ValidateApproval,
         [string]$ExactConfirmation,
         [AllowNull()][object]$Details
     )
@@ -1316,6 +1399,8 @@ function Invoke-IRChange {
         return $null
     }
 
+    $initial = Assert-IRLiveIdentity
+    Write-IRInfo "Tenant $($initial.TenantId) | Operator $($initial.Operator)"
     Write-IRFailure "$Impact impact: $Action"
     $typed = Read-Host "Type '$ExactConfirmation' to continue"
     if ($typed -cne $ExactConfirmation) {
@@ -1324,13 +1409,22 @@ function Invoke-IRChange {
         return $null
     }
 
+    $verified = Assert-IRLiveIdentity
+    if ($verified.TenantId -ne $initial.TenantId -or $verified.Operator -ne $initial.Operator) {
+        throw 'Session identity changed during confirmation.'
+    }
+    if ($ValidateApproval) { & $ValidateApproval }
+    if ($script:IR.Mode -ne 'Live') { throw 'Live mode ended during confirmation.' }
     $approvalDetails = [ordered]@{
+        Tenant = $verified.TenantId
+        Operator = $verified.Operator
         Impact = $Impact
         ConfirmationPhraseMatched = $true
         OperationDetails = $Details
     }
     $null = Add-IRActionLog -Action $Action -Status Approved -Target $Target -Details $approvalDetails -RequireDurable
 
+    $script:IR.CaseTenant = $verified.TenantId
     try {
         $result = & $Operation
         try {
@@ -1345,7 +1439,8 @@ function Invoke-IRChange {
     catch {
         $operationError = $_
         try {
-            $null = Add-IRActionLog -Action $Action -Status Error -Target $Target -Details $operationError.Exception.Message -RequireDurable
+            $failure = if ($ValidateApproval) { @{ Error = $operationError.Exception.Message; OperationDetails = $Details } } else { $operationError.Exception.Message }
+            $null = Add-IRActionLog -Action $Action -Status Error -Target $Target -Details $failure -RequireDurable
         }
         catch {
             Write-Warning "The tenant operation failed and the failure could not be appended to the durable action log: $($_.Exception.Message)"
@@ -1436,6 +1531,7 @@ function Invoke-IRRetry {
             $baseSleep = if ($null -ne $retryAfter) { [double]$retryAfter } else { $delaySeconds }
             $sleep = [math]::Min(300.0, $baseSleep + $jitter)
             Write-IRWarn "Transient service error. Retrying in $([math]::Round($sleep, 1)) seconds ($attempt/$MaximumAttempts)."
+            $script:IR.Retries++
             Start-Sleep -Seconds $sleep
             $delaySeconds = [math]::Min(30.0, $delaySeconds * 2)
         }
@@ -1853,6 +1949,10 @@ function Connect-IRExchange {
     }
 
     $script:IR.Connections.Exchange = $true
+    if (-not $script:IR.TenantId) {
+        $resolved = @(Get-IRServiceIdentity | Where-Object { $_.Service -eq 'Exchange' -and $_.Status -eq 'Resolved' })
+        if ($resolved.Count -eq 1) { $script:IR.TenantId = $resolved[0].TenantId }
+    }
     Write-IRSuccess 'Exchange Online connected.'
 }
 
@@ -2143,6 +2243,18 @@ function Test-IRPreflight {
         }
     }
 
+    if ($Online) {
+        $sessions = @(Get-IRServiceIdentity)
+        foreach ($row in $sessions) {
+            & $addCheck "$($row.Service) session" $(if ($row.Status -eq 'Resolved') { 'Pass' } else { 'Warn' }) $false (
+                "$($row.Status) | $($row.TenantId) | $($row.Operator) | $($row.Permissions)")
+        }
+        try {
+            $null = Assert-IRLiveIdentity -Sessions $sessions
+            & $addCheck 'Tenant and operator agreement' 'Pass' $true 'Connected write services agree'
+        }
+        catch { & $addCheck 'Tenant and operator agreement' 'Fail' $true $_.Exception.Message }
+    }
     $requiredFailure = @($checks | Where-Object { $_.Required -and $_.Status -eq 'Fail' }).Count -gt 0
     $overall = if ($requiredFailure) {
         'Fail'
@@ -2277,25 +2389,190 @@ function Reset-IRUserPassword {
     return $result
 }
 
+function Get-IRPlanKey {
+    param([ValidateSet('Requester','Approver')][string]$Role)
+    $policy = $script:IR.SignInPolicy
+    if (-not $policy -or [guid]$policy.TenantId -eq [guid]::Empty -or
+        -not (Test-IRUpn $policy.Requester.Account) -or -not (Test-IRUpn $policy.Approver.Account) -or
+        $policy.Requester.Account -eq $policy.Approver.Account -or
+        $policy.Requester.PublicKey -ceq $policy.Approver.PublicKey) {
+        throw 'A trusted policy with distinct responder identities and keys is required.'
+    }
+    $key = [Security.Cryptography.RSA]::Create()
+    try {
+        $encoded = [string]$policy.$Role.PublicKey
+        $length = 0
+        $key.ImportSubjectPublicKeyInfo([Convert]::FromBase64String($encoded), [ref]$length)
+        if ($key.KeySize -lt 2048 -or [Convert]::ToBase64String($key.ExportSubjectPublicKeyInfo()) -cne $encoded) {
+            throw 'An approval key must be canonical RSA SubjectPublicKeyInfo of at least 2048 bits.'
+        }
+        return $key
+    }
+    catch { $key.Dispose(); throw }
+}
+
+function Get-IRPlanEvidence {
+    if (-not $script:IR.CasePath -or -not (Test-IREvidenceManifest).IsValid -or
+        -not (Test-IRActionLogChain).Valid) { throw 'The case must have a valid, current evidence manifest and journal.' }
+    return (Get-FileHash -LiteralPath (Join-Path $script:IR.CasePath 'evidence_manifest.sha256.json') -Algorithm SHA256).Hash
+}
+
+function Read-IRSignInRequest {
+    param([Parameter(Mandatory)]$Request, [switch]$RequireApproval)
+
+    $bytes = [Convert]::FromBase64String($Request.Payload)
+    if ($bytes.Length -gt 8192 -or [Convert]::ToBase64String($bytes) -cne $Request.Payload) { throw 'Invalid plan encoding.' }
+    $key = Get-IRPlanKey Requester
+    try {
+        if (-not $key.VerifyData($bytes, [Convert]::FromBase64String($Request.RequestSignature), [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pss)) {
+            throw 'Invalid requester signature.'
+        }
+    } finally { $key.Dispose() }
+    $text = [Text.UTF8Encoding]::new($false, $true).GetString($bytes)
+    $plan = $text | ConvertFrom-Json -DateKind String -Depth 4 -ErrorAction Stop
+    $policy = $script:IR.SignInPolicy
+    if ($plan.Created -isnot [long] -or $plan.Expires -isnot [long] -or
+        $plan.Schema -cne 'ir-sign-in/v1' -or $plan.Action -cnotin 'Block','Unblock' -or
+        $plan.Requester -cne $policy.Requester.Account -or $plan.Approver -cne $policy.Approver.Account -or
+        $plan.TenantId -ne $policy.TenantId -or $plan.Id -cnotmatch '^[0-9a-f]{32}$' -or
+        $plan.Evidence -cnotmatch '^[A-F0-9]{64}$' -or $plan.Enabled -isnot [bool] -or
+        -not (Test-IRUpn $plan.Target) -or [guid]$plan.ObjectId -eq [guid]::Empty -or
+        ($plan | ConvertTo-Json -Compress) -cne $text) {
+        throw 'Plan does not match the authorized identities, tenant or operation.'
+    }
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    if ($plan.Expires -le $plan.Created -or $plan.Expires -le $now -or $plan.Created -gt $now -or $plan.Expires -gt ($plan.Created + 1800)) {
+        throw 'Expired or invalid approval time window.'
+    }
+    if ($RequireApproval) {
+        $key = Get-IRPlanKey Approver
+        try {
+            $challenge = [Text.Encoding]::UTF8.GetBytes("Approve/v1|$($Request.Payload)|$($Request.RequestSignature)")
+            if (-not $key.VerifyData($challenge, [Convert]::FromBase64String($Request.ApprovalSignature), [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pss)) {
+                throw 'Invalid approver signature.'
+            }
+        } finally { $key.Dispose() }
+    }
+    return $plan
+}
+
+function New-IRSignInRequest {
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)][ValidateSet('Block','Unblock')][string]$Action,
+        [Parameter(Mandatory)][Security.Cryptography.RSA]$RequesterKey,
+        [string]$UserPrincipalName, [ValidateRange(1,30)][int]$Minutes = 10
+    )
+    $user = Get-IRGraphUser -UserPrincipalName $UserPrincipalName
+    $identity = Assert-IRLiveIdentity
+    $policy = $script:IR.SignInPolicy
+    if (-not $policy -or $identity.Operator -ne $policy.Requester.Account -or
+        $identity.TenantId -ne $policy.TenantId -or $user.AccountEnabled -isnot [bool]) {
+        throw 'Only the configured requester may prepare a plan for this tenant.'
+    }
+    $approver = Get-IRPlanKey Approver
+    $approver.Dispose()
+    if ($user.AccountEnabled -eq ($Action -eq 'Unblock')) { throw 'The account is already in the requested state.' }
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $plan = [ordered]@{
+        Schema = 'ir-sign-in/v1'
+        Id = [guid]::NewGuid().ToString('N')
+        CaseId = $script:IR.CaseId
+        TenantId = $identity.TenantId
+        ObjectId = [string]$user.Id
+        Target = $user.UserPrincipalName
+        Enabled = $user.AccountEnabled
+        Action = if ($Action -eq 'Block') { 'Block' } else { 'Unblock' }
+        Requester = $policy.Requester.Account
+        Approver = $policy.Approver.Account
+        Created = $now
+        Expires = $now + (60 * $Minutes)
+        Evidence = Get-IRPlanEvidence
+    }
+    if (-not $PSCmdlet.ShouldProcess($plan.Target, "Sign request to $Action account access")) { return }
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($plan | ConvertTo-Json -Compress))
+    $request = [pscustomobject]@{
+        Payload = [Convert]::ToBase64String($bytes)
+        RequestSignature = [Convert]::ToBase64String($RequesterKey.SignData($bytes, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pss))
+    }
+    $null = Read-IRSignInRequest $request
+    return $request
+}
+
+function Approve-IRSignInRequest {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Request, [Parameter(Mandatory)][Security.Cryptography.RSA]$ApproverKey)
+    $plan = Read-IRSignInRequest $Request
+    $plan | Format-List * | Out-Host
+    $phrase = "APPROVE $($plan.Id)"
+    if ((Read-Host "Type '$phrase' to authorize this exact request") -cne $phrase) {
+        throw 'Request refused. No approval was issued.'
+    }
+    $challenge = [Text.Encoding]::UTF8.GetBytes("Approve/v1|$($Request.Payload)|$($Request.RequestSignature)")
+    $approval = [pscustomobject]@{
+        Payload = $Request.Payload
+        RequestSignature = $Request.RequestSignature
+        ApprovalSignature = [Convert]::ToBase64String($ApproverKey.SignData($challenge, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pss))
+    }
+    $null = Read-IRSignInRequest $approval -RequireApproval
+    return $approval
+}
+
+function Confirm-IRSignInPlan {
+    param($Approval, [string]$Action, $User, [switch]$Consume)
+    if (-not $Approval) { throw 'A signed two-person approval is required for account status changes.' }
+    $plan = Read-IRSignInRequest $Approval -RequireApproval
+    $context = Assert-IRLiveIdentity
+    if ($plan.CaseId -cne $script:IR.CaseId -or $context.TenantId -ne $plan.TenantId -or
+        $context.Operator -ne $plan.Requester -or $User.Id -ne $plan.ObjectId -or
+        $User.UserPrincipalName -ne $plan.Target -or $Action -ne $plan.Action -or
+        $User.AccountEnabled -isnot [bool] -or $User.AccountEnabled -ne $plan.Enabled) {
+        throw 'The case, session, action or target state changed.'
+    }
+    $receipt = Join-Path $script:IR.CasePath "approval-$($plan.Id).json"
+    if (Test-Path -LiteralPath $receipt) { throw 'Approval already consumed.' }
+    if ($plan.Evidence -cne (Get-IRPlanEvidence)) { throw 'The evidence digest changed.' }
+    if ($Consume) {
+        $null = Read-IRSignInRequest $Approval -RequireApproval
+        $file = [IO.File]::Open($receipt, 'CreateNew', 'Write', 'None')
+        try {
+            $file.Write([Text.Encoding]::UTF8.GetBytes(($Approval | ConvertTo-Json -Compress)))
+            $file.Flush($true)
+        } finally { $file.Dispose() }
+    }
+    return [ordered]@{ Id = $plan.Id; Evidence = $plan.Evidence; Requester = $plan.Requester; Approver = $plan.Approver; ObjectId = $plan.ObjectId }
+}
+
 function Set-IRUserSignIn {
     [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
     param(
         [string]$UserPrincipalName,
         [Parameter(Mandatory)]
         [ValidateSet('Block', 'Unblock')]
-        [string]$Action
+        [string]$Action,
+        [psobject]$Approval
     )
 
     $user = Get-IRGraphUser -UserPrincipalName $UserPrincipalName
     $null = Connect-IRGraph -Scopes @('User.Read.All', 'User.EnableDisableAccount.All') -Modules @('Microsoft.Graph.Users')
+    $validation = $null
+    $approvalRef = $null
+    if ($script:IR.SignInPolicy -or $Approval) {
+        $approvalRef = Confirm-IRSignInPlan -Approval $Approval -Action $Action -User $user
+        $planAction = $Action
+        $validation = {
+            $fresh = Get-MgUser -UserId $user.Id -Property Id, UserPrincipalName, AccountEnabled -ErrorAction Stop
+            $null = Confirm-IRSignInPlan -Approval $Approval -Action $planAction -User $fresh -Consume
+        }
+    }
     $enabled = $Action -eq 'Unblock'
     $operation = {
-        Invoke-IRRetry -Operation {
-            Update-MgUser -UserId $user.Id -AccountEnabled:$enabled -ErrorAction Stop
-        } | Out-Null
+        # A failed approved operation needs reconciliation and a fresh plan.
+        Update-MgUser -UserId $user.Id -AccountEnabled:$enabled -ErrorAction Stop | Out-Null
     }
     $token = "$($Action.ToUpperInvariant()) $($user.UserPrincipalName)"
-    return Invoke-IRChange -Target $user.UserPrincipalName -Action "$Action user sign-in" -Impact Critical -ExactConfirmation $token -Operation $operation -Details @{
+    return Invoke-IRChange -Target $user.UserPrincipalName -Action "$Action user sign-in" -Impact Critical -ExactConfirmation $token -Operation $operation -ValidateApproval $validation -Details @{
+        Approval = $approvalRef
         PreviousAccountEnabled = $user.AccountEnabled
         NewAccountEnabled = $enabled
     } -Confirm:$false
@@ -2561,6 +2838,105 @@ function Get-IRAcceptedDomain {
     } | Sort-Object -Unique)
 }
 
+function Add-IRCollectionWindow {
+    param(
+        [string]$Collector, [datetime]$Start, [datetime]$End, [datetime]$RequestedStart,
+        [hashtable]$Filters, [string]$Reason, [int]$Pages, [int]$Ceiling,
+        [int]$PageSize, [int]$MaximumResults, [int]$RetryStart, [object[]]$Rows,
+        [string]$DateProperty, [string]$Checkpoint
+    )
+
+    $first = $null
+    $last = $null
+    foreach ($item in $Rows) {
+        $value = Get-IRProperty $item $DateProperty
+        if (-not $value) { continue }
+        try { $stamp = ([datetime]$value).ToUniversalTime() } catch { continue }
+        if (-not $first -or $stamp -lt $first) { $first = $stamp }
+        if (-not $last -or $stamp -gt $last) { $last = $stamp }
+    }
+    $status = if ($Reason -eq 'Service unavailable') { 'Unavailable' }
+        elseif ($Reason) { 'Partial' }
+        elseif ($Rows.Count) { 'Collected' } else { 'Empty' }
+    $id = $script:IR.Windows.Count + 1
+    $window = [pscustomobject][ordered]@{
+        Id = $id
+        Collector = $Collector
+        Target = if ($Collector -eq 'Trace') { $Filters.UserPrincipalName } else { $Filters.UserIds -join ', ' }
+        Filter = if ($Collector -eq 'Trace') { $Filters.Direction } else { "$($Filters.RecordType) $($Filters.Operations -join ', ')" }
+        Status = $status
+        Reason = $Reason
+        RequestedStartUtc = $RequestedStart.ToString('o')
+        StartUtc = $Start.ToString('o')
+        EndUtc = $End.ToString('o')
+        FirstRecordUtc = if ($first) { $first.ToString('o') }
+        LastRecordUtc = if ($last) { $last.ToString('o') }
+        Records = $Rows.Count
+        MaximumResults = $MaximumResults
+        Pages = $Pages
+        PageLimit = $Ceiling
+        PageSize = $PageSize
+        Retries = $script:IR.Retries - $RetryStart
+        Checkpoint = $Checkpoint
+    }
+    $script:IR.Windows.Add($window)
+    if ($status -in 'Partial','Unavailable' -and $Start -lt $End -and $Reason -ne 'Retention limit') {
+        $script:IR.Recovery[$id] = @{
+            Collector = $Collector
+            Filters = $Filters
+            From = $Start
+            To = $End
+            CaseId = $script:IR.CaseId
+            TenantId = $script:IR.TenantId
+        }
+    }
+    $null = Add-IRActionLog -Action 'Record collection coverage' -Target $Collector -Status Read -Details $window
+}
+
+function Resume-IRCollection {
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory)][int]$Id, [datetime]$StartDateUtc, [datetime]$EndDateUtc)
+
+    $gap = $script:IR.Recovery[$Id]
+    if (-not $gap -or -not $script:IR.CaseId -or $gap.CaseId -cne $script:IR.CaseId -or
+        $gap.TenantId -ne $script:IR.TenantId) { throw 'No retryable window for this case and tenant.' }
+    $start = if ($PSBoundParameters.ContainsKey('StartDateUtc')) { $StartDateUtc.ToUniversalTime() } else { $gap.From }
+    $end = if ($PSBoundParameters.ContainsKey('EndDateUtc')) { $EndDateUtc.ToUniversalTime() } else { $gap.To }
+    if ($start -lt $gap.From -or $end -gt $gap.To -or $start -ge $end) { throw 'Retry must stay inside the original window.' }
+    if (-not $PSCmdlet.ShouldProcess("Window $Id", 'Repeat read-only collection and export separate evidence')) { return }
+    Connect-IRExchange
+    $identity = Assert-IRLiveIdentity
+    if (-not $gap.TenantId -or $gap.TenantId -ne $identity.TenantId) {
+        throw 'Retry requires the original verified tenant GUID.'
+    }
+    $params = $gap.Filters.Clone()
+    $params.StartDateUtc = $start
+    $params.EndDateUtc = $end
+    $records = @(switch ($gap.Collector) {
+        'Trace' { Get-IRMessageTrace @params }
+        'Audit' { Search-IRUnifiedAuditLog @params }
+        default { throw 'Unknown collection type.' }
+    })
+    $path = Export-IRData -Data $records -BaseName "Retry-$Id-$($gap.Collector)" -Format Json -Subdirectory 'Reports'
+    [pscustomobject]@{ OriginalWindow = $Id; Records = $records.Count; Export = $path; Coverage = $script:IR.Windows[-1] }
+}
+
+function ConvertTo-IRCoverageHtml {
+    if (-not $script:IR.Windows.Count) { return }
+    '<h2>Evidence coverage</h2><p>UTC windows and observed timestamps. Empty means the query returned no records. It does not establish absence of activity. Retry exports can overlap earlier results.</p>'
+    '<table><thead><tr><th>Query</th><th>Outcome</th><th>Requested start / effective range</th><th>Observed range</th><th>Rows / limit</th><th>Pages / limit</th><th>Retries</th><th>Checkpoint</th></tr></thead><tbody>'
+    foreach ($w in $script:IR.Windows) {
+        '<tr>'
+        foreach ($cell in @("#$($w.Id) $($w.Collector) $($w.Target) $($w.Filter)", "$($w.Status) $($w.Reason)",
+            "$($w.RequestedStartUtc) / $($w.StartUtc) to $($w.EndUtc)", "$($w.FirstRecordUtc) / $($w.LastRecordUtc)",
+            "$($w.Records) / $($w.MaximumResults)", "$($w.Pages) / $($w.PageLimit)", "$($w.Retries)", $w.Checkpoint)) {
+            '<td>' + (ConvertTo-IRHtml $cell) + '</td>'
+        }
+        '</tr>'
+    }
+    '</tbody></table><p>Audit retention and service access depend on licenses, roles and configuration. User OAuth grant queries exclude tenant-wide admin consent.</p>'
+}
+
 function Get-IRMessageTrace {
     [CmdletBinding()]
     param(
@@ -2593,7 +2969,8 @@ function Get-IRMessageTrace {
     else {
         $end.AddDays(-$DaysBack)
     }
-    $retentionFloor = [datetime]::UtcNow.AddDays(-90)
+    $requestedStart = $start
+    $retentionFloor = if ($PSBoundParameters.ContainsKey('EndDateUtc')) { [datetime]::UtcNow.AddDays(-90) } else { $end.AddDays(-90) }
     if ($start -lt $retentionFloor) {
         Write-IRWarn 'Message trace retains at most 90 days. The start time was moved to the retention boundary.'
         $start = $retentionFloor
@@ -2602,11 +2979,15 @@ function Get-IRMessageTrace {
         throw 'Message trace StartDateUtc must be earlier than EndDateUtc.'
     }
 
-    $directions = if ($Direction -eq 'Both') { @('Sent', 'Received') } else { @($Direction) }
+    [string[]]$directions = if ($Direction -eq 'Both') { @('Sent', 'Received') } else { @($Direction) }
     $results = [System.Collections.Generic.List[object]]::new()
     $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $queryCount = 0
-    $incomplete = $false
+    $retryStart = $script:IR.Retries
+    $checkpoint = ''
+    $reason = if ($requestedStart -lt $start) { 'Retention limit' } else { '' }
+    $incomplete = [bool]$reason
+    $filters = @{ UserPrincipalName = $upn; Direction = $Direction; SubjectContains = $SubjectContains }
 
     foreach ($currentDirection in $directions) {
         $windowEnd = $end
@@ -2621,6 +3002,7 @@ function Get-IRMessageTrace {
             while ($results.Count -lt $MaximumResults) {
                 if ($queryCount -ge $MaximumQueries) {
                     $incomplete = $true
+                    $reason = 'Query limit'
                     Write-IRWarn "Message trace stopped at the configured $MaximumQueries-query ceiling."
                     break
                 }
@@ -2642,9 +3024,15 @@ function Get-IRMessageTrace {
                     $parameters.StartingRecipientAddress = $cursorRecipient
                 }
 
-                $batch = @(Invoke-IRRetry -Operation {
-                    Get-MessageTraceV2 @parameters
-                })
+                try {
+                    $batch = @(Invoke-IRRetry -Operation { Get-MessageTraceV2 @parameters })
+                    $checkpoint = "$currentDirection query $queryCount through $($cursorEnd.ToString('o'))"
+                }
+                catch {
+                    $reason = if ($queryCount -eq 1) { 'Service unavailable' } else { 'Query failed' }
+                    Add-IRCollectionWindow Trace $start $end $requestedStart $filters $reason $queryCount $MaximumQueries $PageSize $MaximumResults $retryStart $results.ToArray() ReceivedUtc $checkpoint
+                    throw
+                }
                 if ($batch.Count -eq 0) {
                     break
                 }
@@ -2689,6 +3077,7 @@ function Get-IRMessageTrace {
                 $nextRecipient = [string](Get-IRProperty -InputObject $last -Name RecipientAddress)
                 if ($nextEnd -eq $cursorEnd -and $nextRecipient -eq $cursorRecipient) {
                     $incomplete = $true
+                    $reason = 'Repeated cursor'
                     Write-IRWarn "Message trace pagination stalled at $cursorEnd / $cursorRecipient. Narrow the time range for complete coverage."
                     break
                 }
@@ -2697,6 +3086,10 @@ function Get-IRMessageTrace {
             }
 
             if ($queryCount -ge $MaximumQueries) {
+                if ($windowStart -gt $start -or $currentDirection -ne $directions[-1]) {
+                    $incomplete = $true
+                    $reason = 'Query limit'
+                }
                 break
             }
             # Overlap exactly at the boundary and rely on the record key to
@@ -2706,6 +3099,8 @@ function Get-IRMessageTrace {
     }
 
     $ordered = @($results.ToArray() | Sort-Object -Property ReceivedUtc -Descending)
+    if ($results.Count -ge $MaximumResults) { $reason = 'Result limit' }
+    Add-IRCollectionWindow Trace $start $end $requestedStart $filters $reason $queryCount $MaximumQueries $PageSize $MaximumResults $retryStart $ordered ReceivedUtc $checkpoint
     $script:IR.Results.MessageTrace = $ordered
     $script:IR.Results.MessageTraceMetadata = [pscustomobject]@{
         StartUtc = $start
@@ -2713,6 +3108,7 @@ function Get-IRMessageTrace {
         Direction = $Direction
         Records = $ordered.Count
         Queries = $queryCount
+        Reason = $reason
         Incomplete = $incomplete
         MaximumResults = $MaximumResults
     }
@@ -3158,10 +3554,16 @@ function Search-IRUnifiedAuditLog {
     $page = 0
     $incomplete = $false
     $consecutiveDuplicatePages = 0
+    $filters = @{ UserIds = @($UserIds | Where-Object { $_ }); Operations = @($Operations | Where-Object { $_ }); RecordType = $RecordType }
+    $retryStart = $script:IR.Retries
+    $checkpoint = ''
+    $reason = ''
     while ($results.Count -lt $MaximumResults) {
         $page++
         if ($page -gt 200) {
             $incomplete = $true
+            $page = 200
+            $reason = 'Page limit'
             Write-IRWarn 'Unified audit log paging guard was reached.'
             break
         }
@@ -3178,9 +3580,15 @@ function Search-IRUnifiedAuditLog {
         if ($Operations) { $parameters.Operations = $Operations }
         if (-not [string]::IsNullOrWhiteSpace($RecordType)) { $parameters.RecordType = $RecordType }
 
-        $batch = @(Invoke-IRRetry -Operation {
-            Search-UnifiedAuditLog @parameters
-        })
+        try {
+            $batch = @(Invoke-IRRetry -Operation { Search-UnifiedAuditLog @parameters })
+            $checkpoint = "Page $page"
+        }
+        catch {
+            $reason = if ($page -eq 1) { 'Service unavailable' } else { 'Query failed' }
+            Add-IRCollectionWindow Audit $start $end $start $filters $reason $page 200 $PageSize $MaximumResults $retryStart $results.ToArray() CreationDate $checkpoint
+            throw
+        }
         if ($batch.Count -eq 0) {
             break
         }
@@ -3211,6 +3619,7 @@ function Search-IRUnifiedAuditLog {
             $consecutiveDuplicatePages++
             if ($consecutiveDuplicatePages -ge 2) {
                 $incomplete = $true
+                $reason = 'Repeated page'
                 Write-IRWarn 'Unified audit log returned repeated pages without new records; paging stopped to avoid an infinite loop.'
                 break
             }
@@ -3220,9 +3629,11 @@ function Search-IRUnifiedAuditLog {
 
     if ($results.Count -ge $MaximumResults) {
         $incomplete = $true
+        $reason = 'Result limit'
         Write-IRWarn "Unified audit log reached the configured $MaximumResults-record ceiling. Narrow the time window or filters."
     }
     $array = $results.ToArray()
+    Add-IRCollectionWindow Audit $start $end $start $filters $reason $page 200 $PageSize $MaximumResults $retryStart $array CreationDate $checkpoint
     $script:IR.Results.UnifiedAuditRaw = $array
     $script:IR.Results.UnifiedAuditMetadata = [pscustomobject]@{
         StartUtc = $start
@@ -3231,6 +3642,7 @@ function Search-IRUnifiedAuditLog {
         RecordType = $RecordType
         Records = $array.Count
         Pages = $page
+        Reason = $reason
         Incomplete = $incomplete
     }
     $null = Add-IRActionLog -Action 'Search Unified Audit Log' -Status Read -Target ($UserIds -join ',') -Details @{
@@ -5352,6 +5764,7 @@ function New-IRCaseReport {
     $policySnapshot = Get-IRProperty -InputObject $policyResult -Name 'Snapshot'
     $policyStatus = @(Get-IRProperty -InputObject $policySnapshot -Name 'Status' -Default @())
 
+    $null = $builder.AppendLine((ConvertTo-IRCoverageHtml) -join [Environment]::NewLine)
     $null = $builder.AppendLine('<h2>Investigator summary</h2>')
     $null = $builder.AppendLine('<table><thead><tr><th>Evidence area</th><th>Observed result</th><th>Investigator significance</th></tr></thead><tbody>')
     $summaryRows = @(
@@ -5887,6 +6300,9 @@ function Invoke-IRComprehensiveCollection {
     $statusArray = $status.ToArray()
     $null = Export-IRData -Data $statusArray -BaseName 'CollectionStatus' -Format Csv -Subdirectory 'Reports'
     $null = Export-IRData -Data $statusArray -BaseName 'CollectionStatus' -Format Json -Subdirectory 'Reports'
+    if ($script:IR.Windows.Count) {
+        $null = Export-IRData -Data $script:IR.Windows.ToArray() -BaseName 'CollectionWindows' -Format Json -Subdirectory 'Reports'
+    }
     $reportPath = New-IRCaseReport -CollectionStatus $statusArray
     $packageFiles = @()
     if ($CreateAxiomImport) { $packageFiles = @(New-IRAxiomImportPackage) }
@@ -6371,6 +6787,7 @@ function Show-IRInvestigationMenu {
         Write-IRConsole -Message '  3. Find phishing spread from a sender'
         Write-IRConsole -Message '  4. Warn selected internal recipients from spread result'
         Write-IRConsole -Message '  5. Search SharePoint file access by path fragment'
+        Write-IRConsole -Message '  6. Review query coverage and retry an incomplete window'
         Write-IRConsole -Message '  0. Back'
         switch (Read-Host 'Select') {
             '1' {
@@ -6397,6 +6814,13 @@ function Show-IRInvestigationMenu {
                     $events = @(Get-IRSharePointFileAccess -PathFragment $fragment -DaysBack ([math]::Min(180, $script:IR.Days)) -UserPrincipalName $script:IR.TargetUpn)
                     if ($events.Count) { $null = Export-IRData -Data $events -BaseName 'SharePointFileAccess' -Format Csv -Subdirectory 'SharePoint' }
                     $events
+                }
+            }
+            '6' {
+                Invoke-IRMenuAction -Name 'Collection coverage' -Operation {
+                    $script:IR.Windows | Format-Table Id, Collector, Target, Status, Reason, Records, Pages, Retries -Wrap | Out-Host
+                    $choice = Read-Host 'Retry window number (Enter to return)'
+                    if ($choice) { Resume-IRCollection -Id ([int]$choice) -Confirm }
                 }
             }
             '0' { return }
