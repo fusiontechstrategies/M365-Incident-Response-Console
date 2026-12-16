@@ -2,11 +2,13 @@
 
 All notable project changes are documented here.
 
-## 5.2.0
+## 6.0.0 | 2026-12-16
 
 - Record and review offline investigator handoffs with a case-bound journal and HTML report.
-- Validate the Microsoft Teams 8.1.0 baseline.
-- Prepare the first Authenticode-signed PowerShell Gallery release.
+- Update the dependency baselines to Microsoft Graph 2.42.0, SharePoint Online 16.0.27911.12001 and Microsoft Teams 8.1.0.
+- Align delegated Graph permissions for account status, Conditional Access and application investigations. Validate the returned tenant ID and avoid forwarding cached scopes on reconnect.
+- Request indirect app role assignments with eventual consistency and limit the removal menu to verified direct assignments.
+- Stop using the investigated mailbox as the Exchange authentication hint. Keep the GitHub release separate from the pending Authenticode and Gallery process.
 
 ## 5.1.1 | 2026-11-16
 

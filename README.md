@@ -11,9 +11,9 @@
 [![PowerShell 7.6+](https://img.shields.io/badge/PowerShell-7.6%2B-5391FE?logo=powershell&logoColor=white)](https://github.com/PowerShell/PowerShell)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**Start here:** [Download the v5.1.1 offline evaluation archive](https://github.com/fusiontechstrategies/M365-Incident-Response-Console/archive/5f344acd244135e6139c3281dbf8b0a647eca4ab.zip) · [Run the five-minute offline demo](#five-minute-evaluation-without-a-tenant) · [Download the tested production script](https://github.com/fusiontechstrategies/M365-Incident-Response-Console/releases/download/v5.1.1/M365-IR-Console.ps1) · [Preview a sanitized case report](examples/sanitized-case-report.md) · [Use the current investigation handoff](https://github.com/fusiontechstrategies/M365-Incident-Response-Console/blob/main/examples/compromised-mailbox-handoff.md) · [Follow the safe lab guide](docs/lab-evaluation.md)
+**Start here:** [Download the v6.0.0 offline evaluation archive](https://github.com/fusiontechstrategies/M365-Incident-Response-Console/archive/refs/tags/v6.0.0.zip) · [Run the five-minute offline demo](#five-minute-evaluation-without-a-tenant) · [Download the tested production script](https://github.com/fusiontechstrategies/M365-Incident-Response-Console/releases/download/v6.0.0/M365-IR-Console.ps1) · [Preview a sanitized case report](examples/sanitized-case-report.md) · [Use the current investigation handoff](https://github.com/fusiontechstrategies/M365-Incident-Response-Console/blob/main/examples/compromised-mailbox-handoff.md) · [Follow the safe lab guide](docs/lab-evaluation.md)
 
-Version 5.1.1 is the current tested release. Its automated suite runs offline and never authenticates to a tenant. Live operation remains a separate authorization decision: validate the exact licensed services and workflows you intend to use in an approved test tenant before production use.
+Version 6.0.0 is the current tested release. Its automated suite runs offline and never authenticates to a tenant. Live operation remains a separate authorization decision: validate the exact licensed services and workflows you intend to use in an approved test tenant before production use.
 
 M365 Incident Response Console is a one-file PowerShell application for Microsoft 365 investigation, guarded containment, forensic collection, remediation, and evidence integrity. It brings Microsoft Graph, Exchange Online, Purview, Teams, SharePoint, and local case handling into one interactive workflow.
 
@@ -21,7 +21,7 @@ The application starts in **Audit mode**. Audit mode blocks every tenant mutatio
 
 ## Five-minute evaluation without a tenant
 
-Download and extract the [v5.1.1 evaluation archive pinned to its verified commit](https://github.com/fusiontechstrategies/M365-Incident-Response-Console/archive/5f344acd244135e6139c3281dbf8b0a647eca4ab.zip), or clone the repository and check out commit `5f344acd244135e6139c3281dbf8b0a647eca4ab`. From the extracted directory, run the deterministic walkthrough:
+Download and extract the [v6.0.0 evaluation archive for the release tag](https://github.com/fusiontechstrategies/M365-Incident-Response-Console/archive/refs/tags/v6.0.0.zip), or clone the repository and check out tag `v6.0.0`. From the extracted directory, run the deterministic walkthrough:
 
 ```powershell
 pwsh -NoProfile -File .\scripts\Show-SanitizedFixture.ps1
@@ -103,24 +103,24 @@ Automated validation never authenticates to a tenant. Live-service behavior rema
 
 ### Current module baselines
 
-These versions are validated against the PowerShell Gallery by the dependency smoke workflow.
+These minimum versions apply to the v6.0.0 script. The dependency smoke workflow compares them with the PowerShell Gallery when run.
 
 | Module family | Minimum version | Use |
 | --- | ---: | --- |
 | `ExchangeOnlineManagement` | `3.11.1` | Exchange Online and Microsoft Purview |
-| Microsoft Graph submodules | `2.41.2` | Authentication, users, identity, applications, reports, groups, and devices |
+| Microsoft Graph submodules | `2.42.0` | Authentication, users, identity, applications, reports, groups, and devices |
 | `MicrosoftTeams` | `8.1.0` | Optional Teams collection |
-| `Microsoft.Online.SharePoint.PowerShell` | `16.0.27814.12015` | Optional SharePoint collection |
+| `Microsoft.Online.SharePoint.PowerShell` | `16.0.27911.12001` | Optional SharePoint collection |
 
 Use `-InstallMissingModules` only after reviewing your organization's module-management policy. Installation is limited to the current user and the PowerShell Gallery.
 
 ## Quick start
 
-Open PowerShell 7.6 or later, then copy and paste this block. It downloads the versioned v5.1.1 release asset and refuses to continue if its SHA-256 digest differs from the digest published for that asset.
+Open PowerShell 7.6 or later, then copy and paste this block. It downloads the versioned v6.0.0 release asset and refuses to continue if its SHA-256 digest differs from the digest published for that asset.
 
 ```powershell
-$releaseUri = 'https://github.com/fusiontechstrategies/M365-Incident-Response-Console/releases/download/v5.1.1/M365-IR-Console.ps1'
-$expectedSha256 = '8AEF86DD301B272EF6F796B460CBDA6838C11B48F4FCF7AC600A627CDD18B634'
+$releaseUri = 'https://github.com/fusiontechstrategies/M365-Incident-Response-Console/releases/download/v6.0.0/M365-IR-Console.ps1'
+$expectedSha256 = '88F86DF7C541439A4FCA03BA104FDF0C7A4EDA1A2EB66B4454DDD73136CEE60D'
 $destination = Join-Path -Path (Get-Location) -ChildPath 'M365-IR-Console.ps1'
 $download = "$destination.download"
 
@@ -144,7 +144,7 @@ pwsh -NoProfile -File .\M365-IR-Console.ps1 -OfflineSelfTest
 pwsh -NoProfile -File .\M365-IR-Console.ps1 -PreflightOnly
 ```
 
-The v5.1.1 release asset is not Authenticode-signed. The digest check above verifies the exact GitHub release asset; it does not establish publisher identity through a code-signing certificate. If organizational policy requires signed PowerShell, do not weaken execution policy. Use your approved internal signing process or wait for a signed release.
+The v6.0.0 release asset is not Authenticode-signed. The digest check above verifies the exact GitHub release asset; it does not establish publisher identity through a code-signing certificate. If organizational policy requires signed PowerShell, do not weaken execution policy. Use your approved internal signing process or wait for a signed release.
 
 For the first tenant-connected run, use a lab tenant and remain in the default Audit mode:
 
@@ -185,7 +185,7 @@ Run the non-authenticated prerequisite report:
 pwsh -File .\M365-IR-Console.ps1 -PreflightOnly
 ```
 
-No PowerShell Gallery package has been published. The v5.1.1 GitHub release includes valid Gallery metadata and isolated modern plus legacy package-consumer tests, but Gallery publication remains a separate action. See the [Gallery release-readiness record](docs/powershell-gallery.md) for the verified package path and remaining signing, account, tenant, and publication gates.
+No PowerShell Gallery package has been published. The v6.0.0 GitHub release includes valid Gallery metadata and isolated modern plus legacy package-consumer tests, but Gallery publication remains a separate action. See the [Gallery release-readiness record](docs/powershell-gallery.md) for the verified package path and remaining signing, account, tenant, and publication gates.
 
 ## Case output
 
@@ -228,14 +228,16 @@ The console requests delegated scopes as individual workflows need them. Common 
 - `AuditLog.Read.All`
 - `IdentityRiskyUser.Read.All`
 - `UserAuthenticationMethod.Read.All`
-- `Application.Read.All`
-- `DelegatedPermissionGrant.Read.All`
-- `AppRoleAssignment.Read.All`
+- `Directory.Read.All` for user grant and application assignment investigations, including service principal details
 - `DeviceManagementManagedDevices.Read.All`
 - `GroupMember.Read.All`
 - `RoleManagement.Read.Directory`
 
-Live response operations can request write scopes such as `User.RevokeSessions.All`, `User-PasswordProfile.ReadWrite.All`, `User.ReadWrite.All`, `Policy.ReadWrite.ConditionalAccess`, `Mail.Send`, `DelegatedPermissionGrant.ReadWrite.All`, `AppRoleAssignment.ReadWrite.All`, and `DeviceManagementManagedDevices.ReadWrite.All`.
+Live response operations can request write scopes such as `User.RevokeSessions.All`, `User-PasswordProfile.ReadWrite.All`, `User.EnableDisableAccount.All`, `Policy.ReadWrite.ConditionalAccess`, `Mail.Send`, `DelegatedPermissionGrant.ReadWrite.All`, `AppRoleAssignment.ReadWrite.All`, and `DeviceManagementManagedDevices.ReadWrite.All`.
+
+In v6, [account changes](https://learn.microsoft.com/graph/api/user-update?view=graph-rest-1.0) pair User.EnableDisableAccount.All with User.Read.All. Conditional Access changes require both Policy.Read.All and Policy.ReadWrite.ConditionalAccess. Consent and an appropriate Entra role are separate requirements.
+
+[User OAuth grants](https://learn.microsoft.com/graph/api/user-list-oauth2permissiongrants?view=graph-rest-1.0) omit tenant-wide grants. Directory.Read.All provides broad directory visibility and requires administrator consent. [Application assignment collection](https://learn.microsoft.com/graph/api/user-list-approleassignments?view=graph-rest-1.0) requests a count with eventual consistency to include indirect assignments. Recent changes can take time to appear. Only confirmed direct user assignments appear in the removal menu.
 
 Audit mode replaces each reviewed write scope with a read-only alternative. An unreviewed write scope causes a closed failure instead of being requested.
 
