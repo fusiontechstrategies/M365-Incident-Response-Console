@@ -16,6 +16,18 @@ BeforeAll {
         )
     }
     function script:Disconnect-MgGraph { [CmdletBinding()] param() }
+    function script:Connect-ExchangeOnline {
+        [CmdletBinding()] param([string]$UserPrincipalName, [switch]$Device, [bool]$ShowBanner)
+    }
+    function script:Get-MgUserAppRoleAssignment {
+        [CmdletBinding()] param([string]$UserId, [switch]$All, [string]$ConsistencyLevel, [string]$CountVariable)
+    }
+    function script:Get-MgUserOauth2PermissionGrant {
+        [CmdletBinding()] param([string]$UserId, [switch]$All)
+    }
+    function script:Get-MgServicePrincipal {
+        [CmdletBinding()] param([string]$ServicePrincipalId, [string[]]$Property)
+    }
 
     function script:Get-MessageTraceV2 {
         [CmdletBinding()]
@@ -44,6 +56,9 @@ BeforeAll {
     }
 
     function script:Reset-IRTestState {
+        $script:IR.TenantId = $null
+        $script:IR.TenantSelectionValidated = $true
+        $script:IR.TargetUpn = $null
         $script:IR.Mode = 'Audit'
         $script:IR.CaseId = $null
         $script:IR.CasePath = $null
@@ -476,10 +491,116 @@ Describe 'Audit and live execution boundaries' {
 }
 
 Describe 'Graph scope safety' {
+    It 'keeps an investigated mailbox out of Exchange authentication' {
+        $script:IR.TargetUpn = 'target@example.com'
+        $script:ready = $false
+        Mock Import-IRModule {}
+        Mock Test-IRExchangeConnected { $script:ready }
+        Mock Connect-ExchangeOnline { $script:ready = $true }
+        Connect-IRExchange
+        Should -Invoke Connect-ExchangeOnline -Exactly -Times 1 -ParameterFilter { -not $UserPrincipalName }
+    }
+
+    It 'rejects a Graph reconnect to the wrong tenant and preserves the requested ID' {
+        $script:IR.TenantId = '11111111-1111-1111-1111-111111111111'
+        Mock Import-IRModule {}
+        Mock Test-IRGraphConnected { $false }
+        Mock Get-MgContext { [pscustomobject]@{ TenantId = '22222222-2222-2222-2222-222222222222' } }
+        Mock Connect-MgGraph {}
+        Mock Disconnect-MgGraph {}
+        { Connect-IRGraph } | Should -Throw '*expected tenant*'
+        Should -Invoke Disconnect-MgGraph -Exactly -Times 1
+        $script:IR.Connections.Graph | Should -BeFalse
+        $script:IR.TenantId | Should -Be '11111111-1111-1111-1111-111111111111'
+    }
+
+    It 'requests only the current workflow scopes on Live reconnect' {
+        $script:IR.Mode = 'Live'
+        $script:granted = @('Mail.Send')
+        Mock Import-IRModule {}
+        Mock Test-IRGraphConnected { $true }
+        Mock Get-MgContext {
+            [pscustomobject]@{
+                Account = 'analyst@example.com'
+                TenantId = '11111111-1111-1111-1111-111111111111'
+                Scopes = $script:granted
+            }
+        }
+        Mock Disconnect-MgGraph {}
+        Mock Connect-MgGraph { $script:granted = @($Scopes) }
+        $context = Connect-IRGraph -Scopes @('Directory.Read.All')
+        $context.Scopes | Should -Contain 'Directory.Read.All'
+        $context.Scopes | Should -Not -Contain 'Mail.Send'
+    }
+
+    It 'requires the distinct policy read permission even when write consent exists' {
+        Test-IRGraphScopeSatisfied -RequestedScope 'Policy.Read.All' -GrantedScopes @('Policy.ReadWrite.ConditionalAccess') | Should -BeFalse
+        $changes = @('New-IRTemporaryMfaPolicy', 'New-IRConditionalAccessBaseline', 'Set-IRConditionalAccessPolicyState', 'Remove-IRManagedConditionalAccessPolicy')
+        foreach ($change in $changes) {
+            (Get-Command $change).Definition | Should -Match "'Policy.Read.All',\s*'Policy.ReadWrite.ConditionalAccess'"
+        }
+    }
+
+    It 'requests the narrow status permission and keeps both account actions behind the gateway' {
+        Mock Get-IRGraphUser { [pscustomobject]@{UserPrincipalName='user@example.com'; AccountEnabled=$true} }
+        Mock Connect-IRGraph {}
+        Mock Invoke-IRChange {}
+        foreach ($action in @('Block','Unblock')) { Set-IRUserSignIn -Action $action -Confirm:$false }
+        Should -Invoke Connect-IRGraph -Times 2 -Exactly -ParameterFilter {
+            $Scopes.Count -eq 2 -and 'User.Read.All' -in $Scopes -and 'User.EnableDisableAccount.All' -in $Scopes
+        }
+        Should -Invoke Invoke-IRChange -Times 2 -Exactly
+        Test-IRGraphWriteScope -Scope 'User.EnableDisableAccount.All' | Should -BeTrue
+        { ConvertTo-IRAuditGraphScope -Scopes @('User.ReadUpdate.All') } | Should -Throw '*no reviewed*'
+    }
+
+    It 'reads delegated OAuth grants with the supported directory permission and paging' {
+        Mock Get-IRGraphUser { [pscustomobject]@{Id='u1'; UserPrincipalName='user@example.com'} }
+        Mock Connect-IRGraph {}
+        Mock Assert-IRCommand {}
+        Mock Add-IRActionLog {}
+        Mock Get-MgServicePrincipal { [pscustomobject]@{DisplayName='synthetic'} }
+        Mock Get-MgUserOauth2PermissionGrant {
+            [pscustomobject]@{ Id='grant'; ClientId='app'; ResourceId='resource'; Scope='Mail.Read' }
+        }
+        $rows = @(Get-IROAuthGrant)
+        $rows[0].GrantId | Should -Be 'grant'
+        Should -Invoke Connect-IRGraph -Times 1 -Exactly -ParameterFilter {
+            $Scopes.Count -eq 1 -and 'Directory.Read.All' -in $Scopes
+        }
+        Should -Invoke Get-MgUserOauth2PermissionGrant -Times 1 -Exactly -ParameterFilter { $All -and $UserId -eq 'u1' }
+    }
+
+    It 'preserves indirect and ambiguous assignments as evidence and only selects direct user grants' {
+        Mock Get-IRGraphUser { [pscustomobject]@{Id='u1'; UserPrincipalName='user@example.com'} }
+        Mock Connect-IRGraph {}
+        Mock Assert-IRCommand {}
+        Mock Add-IRActionLog {}
+        Mock Get-MgServicePrincipal { [pscustomobject]@{AppRoles=@()} }
+        Mock Get-MgUserAppRoleAssignment {
+            [pscustomobject]@{ Id='direct'; ResourceId='app'; PrincipalType='User'; PrincipalId='u1' }
+            [pscustomobject]@{ Id='inherited'; ResourceId='app'; PrincipalType='Group'; PrincipalId='g1' }
+            [pscustomobject]@{ Id='other'; ResourceId='app'; PrincipalType='User'; PrincipalId='u2' }
+            [pscustomobject]@{ Id='missing'; ResourceId='app' }
+        }
+        $rows = @(Get-IRAppRoleAssignment)
+        $rows.Count | Should -Be 4
+        $direct = @($rows | Where-Object { Test-IRDirectAppRoleAssignment -Assignment $_ })
+        $direct.Count | Should -Be 1
+        $direct[0].AssignmentId | Should -Be 'direct'
+        Should -Invoke Connect-IRGraph -Times 1 -Exactly -ParameterFilter {
+            $Scopes.Count -eq 1 -and 'Directory.Read.All' -in $Scopes
+        }
+        Should -Invoke Get-MgUserAppRoleAssignment -Times 1 -Exactly -ParameterFilter {
+            $All -and $ConsistencyLevel -eq 'eventual' -and $CountVariable
+        }
+    }
+
     It 'maps every reviewed write scope used by the script to a read-only scope' {
         $mapped = @(ConvertTo-IRAuditGraphScope -Scopes @(
             'User.RevokeSessions.All',
             'User-PasswordProfile.ReadWrite.All',
+            'User.EnableDisableAccount.All',
             'User.ReadWrite.All',
             'Policy.ReadWrite.ConditionalAccess',
             'Mail.Send',
@@ -491,8 +612,8 @@ Describe 'Graph scope safety' {
         $mapped | Should -Contain 'User.Read.All'
         $mapped | Should -Contain 'Policy.Read.All'
         $mapped | Should -Contain 'User.Read'
-        $mapped | Should -Contain 'DelegatedPermissionGrant.Read.All'
-        $mapped | Should -Contain 'AppRoleAssignment.Read.All'
+        $mapped | Should -Contain 'Directory.Read.All'
+        @($mapped | Where-Object { $_ -eq 'Directory.Read.All' }).Count | Should -Be 1
         $mapped | Should -Contain 'DeviceManagementManagedDevices.Read.All'
     }
 

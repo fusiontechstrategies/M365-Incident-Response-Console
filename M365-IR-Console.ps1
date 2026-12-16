@@ -1,6 +1,6 @@
 <#PSScriptInfo
 
-.VERSION 5.2.0
+.VERSION 6.0.0
 
 .GUID 3d49185d-e43b-4ad0-8b87-78629275d00f
 
@@ -25,7 +25,7 @@
 .EXTERNALSCRIPTDEPENDENCIES
 
 .RELEASENOTES
-Adds offline case handoff assignment and acceptance, plus verified PowerShell Gallery packaging.
+Updates Graph and SharePoint baselines, corrects delegated permissions, separates investigator login from the target mailbox and adds offline case handoff assignment and acceptance.
 
 .PRIVATEDATA
 
@@ -112,7 +112,7 @@ Adds offline case handoff assignment and acceptance, plus verified PowerShell Ga
     .\M365-IR-Console.ps1 -OfflineSelfTest
 
 .NOTES
-    Version: 5.2.0
+    Version: 6.0.0
     Target runtime: PowerShell 7.6+
     Tested runtime: PowerShell 7.6.4
     License: MIT
@@ -152,7 +152,7 @@ Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'Continue'
 
-$script:IRVersion = [version]'5.2.0'
+$script:IRVersion = [version]'6.0.0'
 $script:IRMinimumPowerShell = [version]'7.6.0'
 $script:IRScriptPath = $PSCommandPath
 $script:IRModuleCatalog = [ordered]@{
@@ -162,52 +162,52 @@ $script:IRModuleCatalog = [ordered]@{
         Purpose = 'Exchange Online and Microsoft Purview connectivity'
     }
     'Microsoft.Graph.Authentication' = [ordered]@{
-        MinimumVersion = [version]'2.41.2'
+        MinimumVersion = [version]'2.42.0'
         Optional = $false
         Purpose = 'Microsoft Graph authentication'
     }
     'Microsoft.Graph.Users' = [ordered]@{
-        MinimumVersion = [version]'2.41.2'
+        MinimumVersion = [version]'2.42.0'
         Optional = $false
         Purpose = 'User and delegated grant operations'
     }
     'Microsoft.Graph.Users.Actions' = [ordered]@{
-        MinimumVersion = [version]'2.41.2'
+        MinimumVersion = [version]'2.42.0'
         Optional = $false
         Purpose = 'Session revocation and mail actions'
     }
     'Microsoft.Graph.Identity.SignIns' = [ordered]@{
-        MinimumVersion = [version]'2.41.2'
+        MinimumVersion = [version]'2.42.0'
         Optional = $false
         Purpose = 'Conditional Access, user risk, and grant removal'
     }
     'Microsoft.Graph.Applications' = [ordered]@{
-        MinimumVersion = [version]'2.41.2'
+        MinimumVersion = [version]'2.42.0'
         Optional = $false
         Purpose = 'Service principals and app role assignments'
     }
     'Microsoft.Graph.Reports' = [ordered]@{
-        MinimumVersion = [version]'2.41.2'
+        MinimumVersion = [version]'2.42.0'
         Optional = $false
         Purpose = 'Sign-in logs'
     }
     'Microsoft.Graph.Groups' = [ordered]@{
-        MinimumVersion = [version]'2.41.2'
+        MinimumVersion = [version]'2.42.0'
         Optional = $true
         Purpose = 'Conditional Access exclusion groups'
     }
     'Microsoft.Graph.Identity.DirectoryManagement' = [ordered]@{
-        MinimumVersion = [version]'2.41.2'
+        MinimumVersion = [version]'2.42.0'
         Optional = $true
         Purpose = 'Tenant domains and directory role templates'
     }
     'Microsoft.Graph.Devices.CorporateManagement' = [ordered]@{
-        MinimumVersion = [version]'2.41.2'
+        MinimumVersion = [version]'2.42.0'
         Optional = $true
         Purpose = 'Intune managed devices'
     }
     'Microsoft.Graph.DeviceManagement' = [ordered]@{
-        MinimumVersion = [version]'2.41.2'
+        MinimumVersion = [version]'2.42.0'
         Optional = $true
         Purpose = 'Intune managed-device removal'
     }
@@ -217,7 +217,7 @@ $script:IRModuleCatalog = [ordered]@{
         Purpose = 'Teams membership and channel inventory'
     }
     'Microsoft.Online.SharePoint.PowerShell' = [ordered]@{
-        MinimumVersion = [version]'16.0.27814.12015'
+        MinimumVersion = [version]'16.0.27911.12001'
         Optional = $true
         Purpose = 'SharePoint Online site and user inventory'
     }
@@ -1658,7 +1658,7 @@ function Test-IRGraphWriteScope {
     if ([string]::IsNullOrWhiteSpace($Scope)) {
         return $false
     }
-    return $Scope -match '(?i)(ReadWrite|\.Write(?:\.|$)|Mail\.Send$|RevokeSessions|PasswordProfile)'
+    return $Scope -match '(?i)(ReadWrite|\.Write(?:\.|$)|Mail\.Send$|RevokeSessions|PasswordProfile|EnableDisableAccount|ReadUpdate)'
 }
 
 function Test-IRGraphScopeSatisfied {
@@ -1677,9 +1677,6 @@ function Test-IRGraphScopeSatisfied {
     $reviewedSuperset = @{
         'User.Read' = 'User.ReadWrite.All'
         'User.Read.All' = 'User.ReadWrite.All'
-        'Policy.Read.All' = 'Policy.ReadWrite.ConditionalAccess'
-        'DelegatedPermissionGrant.Read.All' = 'DelegatedPermissionGrant.ReadWrite.All'
-        'AppRoleAssignment.Read.All' = 'AppRoleAssignment.ReadWrite.All'
         'DeviceManagementManagedDevices.Read.All' = 'DeviceManagementManagedDevices.ReadWrite.All'
     }
     return $reviewedSuperset.ContainsKey($RequestedScope) -and
@@ -1690,13 +1687,14 @@ function ConvertTo-IRAuditGraphScope {
     param([Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Scopes)
 
     $readOnlyReplacement = @{
+        'User.EnableDisableAccount.All' = 'User.Read.All'
         'User.RevokeSessions.All' = 'User.Read.All'
         'User-PasswordProfile.ReadWrite.All' = 'User.Read.All'
         'User.ReadWrite.All' = 'User.Read.All'
         'Policy.ReadWrite.ConditionalAccess' = 'Policy.Read.All'
         'Mail.Send' = 'User.Read'
-        'DelegatedPermissionGrant.ReadWrite.All' = 'DelegatedPermissionGrant.Read.All'
-        'AppRoleAssignment.ReadWrite.All' = 'AppRoleAssignment.Read.All'
+        'DelegatedPermissionGrant.ReadWrite.All' = 'Directory.Read.All'
+        'AppRoleAssignment.ReadWrite.All' = 'Directory.Read.All'
         'DeviceManagementManagedDevices.ReadWrite.All' = 'DeviceManagementManagedDevices.Read.All'
     }
 
@@ -1727,7 +1725,7 @@ function Connect-IRGraph {
     }
 
     $auditOnly = $script:IR.Mode -ne 'Live' -or $WhatIfPreference
-    $requested = if ($auditOnly) {
+    [string[]]$requested = if ($auditOnly) {
         @(ConvertTo-IRAuditGraphScope -Scopes $Scopes)
     }
     else {
@@ -1760,9 +1758,7 @@ function Connect-IRGraph {
             else {
                 Write-IRInfo "Reconnecting Graph to request additional scope(s): $($missingScopes -join ', ')"
             }
-            if (-not $auditOnly) {
-                $requested = @($requested + @($context.Scopes) | Where-Object { $_ } | Sort-Object -Unique)
-            }
+            # Request only this workflow's permissions, even on a Live tenant switch.
             Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null
             $context = $null
         }
@@ -1784,6 +1780,15 @@ function Connect-IRGraph {
         Write-IRInfo "Connecting to Microsoft Graph with scope(s): $($requested -join ', ')"
         Connect-MgGraph @parameters | Out-Null
         $context = Get-MgContext -ErrorAction Stop
+    }
+
+    $expectedTenant = [guid]::Empty
+    if ([string]::IsNullOrWhiteSpace([string]$context.TenantId) -or
+        ([guid]::TryParse([string]$script:IR.TenantId, [ref]$expectedTenant) -and
+         [string]$context.TenantId -ine [string]$expectedTenant)) {
+        $script:IR.Connections.Graph = $false
+        Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null
+        throw 'Microsoft Graph did not return the expected tenant. Stopping before any directory operation.'
     }
 
     $stillMissing = @($requested | Where-Object {
@@ -1840,10 +1845,7 @@ function Connect-IRExchange {
         if ($script:IR.UseDeviceAuthentication -and $command.Parameters.ContainsKey('Device')) {
             $parameters.Device = $true
         }
-        if (-not [string]::IsNullOrWhiteSpace($script:IR.TargetUpn) -and
-            $command.Parameters.ContainsKey('UserPrincipalName')) {
-            $parameters.UserPrincipalName = $script:IR.TargetUpn
-        }
+        # The target mailbox is evidence scope, never the investigator's login hint.
         Connect-ExchangeOnline @parameters | Out-Null
     }
     if (-not (Test-IRExchangeConnected)) {
@@ -2285,7 +2287,7 @@ function Set-IRUserSignIn {
     )
 
     $user = Get-IRGraphUser -UserPrincipalName $UserPrincipalName
-    $null = Connect-IRGraph -Scopes @('User.ReadWrite.All') -Modules @('Microsoft.Graph.Users')
+    $null = Connect-IRGraph -Scopes @('User.Read.All', 'User.EnableDisableAccount.All') -Modules @('Microsoft.Graph.Users')
     $enabled = $Action -eq 'Unblock'
     $operation = {
         Invoke-IRRetry -Operation {
@@ -2370,6 +2372,7 @@ function New-IRTemporaryMfaPolicy {
 
     $user = Get-IRGraphUser -UserPrincipalName $UserPrincipalName
     $null = Connect-IRGraph -Scopes @(
+        'Policy.Read.All',
         'Policy.ReadWrite.ConditionalAccess',
         'User.Read.All'
     ) -Modules @(
@@ -2465,7 +2468,7 @@ function Remove-IRManagedConditionalAccessPolicy {
         [object[]]$Policy
     )
 
-    $null = Connect-IRGraph -Scopes @('Policy.ReadWrite.ConditionalAccess') -Modules @('Microsoft.Graph.Identity.SignIns')
+    $null = Connect-IRGraph -Scopes @('Policy.Read.All', 'Policy.ReadWrite.ConditionalAccess') -Modules @('Microsoft.Graph.Identity.SignIns')
     $removed = [System.Collections.Generic.List[object]]::new()
     foreach ($item in @($Policy)) {
         $id = [string](Get-IRProperty -InputObject $item -Name Id)
@@ -3948,11 +3951,7 @@ function Get-IROAuthGrant {
     param([string]$UserPrincipalName)
 
     $user = Get-IRGraphUser -UserPrincipalName $UserPrincipalName
-    $null = Connect-IRGraph -Scopes @(
-        'User.Read.All',
-        'DelegatedPermissionGrant.Read.All',
-        'Application.Read.All'
-    ) -Modules @(
+    $null = Connect-IRGraph -Scopes @('Directory.Read.All') -Modules @(
         'Microsoft.Graph.Users',
         'Microsoft.Graph.Applications'
     )
@@ -4022,10 +4021,10 @@ function Get-IRAppRoleAssignment {
     param([string]$UserPrincipalName)
 
     $user = Get-IRGraphUser -UserPrincipalName $UserPrincipalName
-    $null = Connect-IRGraph -Scopes @('User.Read.All', 'AppRoleAssignment.Read.All', 'Application.Read.All') -Modules @('Microsoft.Graph.Applications')
+    $null = Connect-IRGraph -Scopes @('Directory.Read.All') -Modules @('Microsoft.Graph.Applications')
     Assert-IRCommand -Name @('Get-MgUserAppRoleAssignment', 'Get-MgServicePrincipal') -Service 'Microsoft Graph'
     $assignments = @(Invoke-IRRetry -Operation {
-        Get-MgUserAppRoleAssignment -UserId $user.Id -All -ErrorAction Stop
+        Get-MgUserAppRoleAssignment -UserId $user.Id -All -ConsistencyLevel eventual -CountVariable irAppRoleCount -ErrorAction Stop
     })
     $cache = @{}
     $rows = foreach ($assignment in $assignments) {
@@ -4041,6 +4040,8 @@ function Get-IRAppRoleAssignment {
         $role = @((Get-IRProperty -InputObject $servicePrincipal -Name 'AppRoles' -Default @()) | Where-Object { [string]$_.Id -eq $roleId } | Select-Object -First 1)
         [pscustomobject][ordered]@{
             AssignmentId = [string]$assignment.Id
+            PrincipalId = [string](Get-IRProperty -InputObject $assignment -Name 'PrincipalId')
+            PrincipalType = [string](Get-IRProperty -InputObject $assignment -Name 'PrincipalType')
             UserId = [string]$user.Id
             UserPrincipalName = $user.UserPrincipalName
             ResourceId = $resourceId
@@ -4056,6 +4057,14 @@ function Get-IRAppRoleAssignment {
     $script:IR.Results.AppRoleAssignments = @($rows)
     $null = Add-IRActionLog -Action 'Collect enterprise application assignments' -Status Read -Target $user.UserPrincipalName -Details @{ Assignments = @($rows).Count }
     return @($rows)
+}
+
+function Test-IRDirectAppRoleAssignment {
+    param([Parameter(Mandatory)]$Assignment)
+
+    return $Assignment.PrincipalType -eq 'User' -and
+        -not [string]::IsNullOrWhiteSpace($Assignment.UserId) -and
+        $Assignment.PrincipalId -eq $Assignment.UserId
 }
 
 function Remove-IRAppRoleAssignment {
@@ -5048,7 +5057,7 @@ function New-IRConditionalAccessBaseline {
         [string]$NamePrefix = 'IR Baseline'
     )
 
-    $scopes = @('Policy.ReadWrite.ConditionalAccess', 'GroupMember.Read.All', 'RoleManagement.Read.Directory', 'User.Read.All')
+    $scopes = @('Policy.Read.All', 'Policy.ReadWrite.ConditionalAccess', 'GroupMember.Read.All', 'RoleManagement.Read.Directory', 'User.Read.All')
     $null = Connect-IRGraph -Scopes $scopes -Modules @(
         'Microsoft.Graph.Identity.SignIns',
         'Microsoft.Graph.Groups',
@@ -5165,7 +5174,7 @@ function Set-IRConditionalAccessPolicyState {
         [Parameter(Mandatory)][ValidateSet('enabled', 'disabled', 'enabledForReportingButNotEnabled')][string]$State
     )
 
-    $null = Connect-IRGraph -Scopes @('Policy.ReadWrite.ConditionalAccess') -Modules @('Microsoft.Graph.Identity.SignIns')
+    $null = Connect-IRGraph -Scopes @('Policy.Read.All', 'Policy.ReadWrite.ConditionalAccess') -Modules @('Microsoft.Graph.Identity.SignIns')
     Assert-IRCommand -Name @('Get-MgIdentityConditionalAccessPolicy', 'Update-MgIdentityConditionalAccessPolicy') -Service 'Microsoft Graph'
     $policy = Get-MgIdentityConditionalAccessPolicy -ConditionalAccessPolicyId $PolicyId -ErrorAction Stop
     Invoke-IRChange -Target "$($policy.DisplayName) [$PolicyId]" -Action "Set Conditional Access policy state to $State" -Impact Critical -ExactConfirmation $PolicyId -Operation {
@@ -6007,7 +6016,7 @@ function Invoke-IROfflineSelfTest {
     }
     & $run 'Audit mode maps reviewed Graph write scopes to read-only scopes' {
         $scopes = @(ConvertTo-IRAuditGraphScope -Scopes @(
-            'User.ReadWrite.All',
+            'User.EnableDisableAccount.All',
             'Policy.ReadWrite.ConditionalAccess',
             'DeviceManagementManagedDevices.ReadWrite.All',
             'AuditLog.Read.All'
@@ -6424,7 +6433,13 @@ function Show-IRIdentityMenu {
             '3' { Invoke-IRMenuAction -Name 'Enterprise application assignments' -Operation { Get-IRAppRoleAssignment } }
             '4' {
                 Invoke-IRMenuAction -Name 'Remove enterprise application assignment' -Operation {
-                    $items = @(Get-IRAppRoleAssignment)
+                    $items = @(Get-IRAppRoleAssignment | Where-Object {
+                        Test-IRDirectAppRoleAssignment -Assignment $_
+                    })
+                    if (-not $items.Count) {
+                        Write-IRInfo 'No confirmed direct application assignments are available for removal.'
+                        return
+                    }
                     $selected = @(Select-IRItem -Items $items -AllowCancel -Prompt 'Assignment number' -Label { param($a) "$($a.Application): $($a.AppRoleValue) [$($a.AssignmentId)]" })
                     if ($selected.Count) { Remove-IRAppRoleAssignment -AssignmentId $selected[0].AssignmentId }
                 }
