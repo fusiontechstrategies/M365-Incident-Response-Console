@@ -1,6 +1,6 @@
 # PowerShell Gallery release readiness
 
-Version 6.0.0 is distributed through GitHub. PowerShell Gallery publication remains pending and requires a separately approved, signed candidate.
+Version 6.1.0 is distributed through GitHub. PowerShell Gallery publication remains pending. The timestamped GitHub assets still require separate Gallery approval and live tenant validation.
 
 `M365-IR-Console` uses the Gallery's single-script package format.
 
@@ -16,7 +16,7 @@ This preserves the existing one-file operator experience and supports both curre
 
 The release executable contains a standard `PSScriptInfo` block with:
 
-- version `6.0.0`
+- version `6.1.0`
 - stable GUID `3d49185d-e43b-4ad0-8b87-78629275d00f`
 - Jeffrey Friedler as author
 - Fusion Technology Strategies as company metadata
@@ -65,13 +65,13 @@ The validated Windows run built the package twice with the same complete digest,
 Modern clients:
 
 ```powershell
-Install-PSResource -Name M365-IR-Console -Version 6.0.0 -Repository PSGallery -Scope CurrentUser
+Install-PSResource -Name M365-IR-Console -Version 6.1.0 -Repository PSGallery -Scope CurrentUser
 ```
 
 Legacy clients:
 
 ```powershell
-Install-Script -Name M365-IR-Console -RequiredVersion 6.0.0 -Repository PSGallery -Scope CurrentUser
+Install-Script -Name M365-IR-Console -RequiredVersion 6.1.0 -Repository PSGallery -Scope CurrentUser
 ```
 
 The repository should remain untrusted unless an organization's policy explicitly says otherwise. Review the package and its source before installation.

@@ -55,7 +55,7 @@ jobs:
           fi
           while IFS= read -r -d '' changed_path; do
             case "$changed_path" in
-              M365-IR-Console.ps1|.github/workflows/dependency-smoke.yml)
+              M365-IR-Console.ps1|scripts/Test-GraphContracts.ps1|.github/workflows/dependency-smoke.yml)
                 run_smoke=true
                 break
                 ;;
@@ -157,6 +157,7 @@ jobs:
               }
           }
 
+          & ./scripts/Test-GraphContracts.ps1
           $preflight = Test-IRPreflight
           if ($preflight.Overall -ne 'Pass') {
               $preflight.Checks | Format-Table -Wrap -AutoSize

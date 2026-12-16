@@ -7,6 +7,6 @@ authors:
     given-names: "Jeffrey"
 repository-code: "https://github.com/fusiontechstrategies/M365-Incident-Response-Console"
 url: "https://github.com/fusiontechstrategies/M365-Incident-Response-Console"
-version: "6.0.0"
+version: "6.1.0"
 date-released: "2026-12-16"
 license: MIT

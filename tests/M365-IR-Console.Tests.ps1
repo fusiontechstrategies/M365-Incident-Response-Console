@@ -4,6 +4,9 @@ BeforeAll {
     . $script:ScriptUnderTest -OutputRoot $script:CaseOutputRoot -NoAutoConnect -SkipPreflight
     $script:IR.Interactive = $false
 
+    function script:Get-ConnectionInformation { [CmdletBinding()] param() }
+    function script:Get-MgUser { [CmdletBinding()] param([string]$UserId, [string[]]$Property) }
+    function script:Update-MgUser { [CmdletBinding()] param([string]$UserId, [bool]$AccountEnabled) }
     function script:Get-MgContext { [CmdletBinding()] param() }
     function script:Connect-MgGraph {
         [CmdletBinding()]
@@ -56,6 +59,10 @@ BeforeAll {
     }
 
     function script:Reset-IRTestState {
+        $script:IR.SignInPolicy = $null
+        $script:IR.Windows.Clear()
+        $script:IR.Recovery.Clear()
+        $script:IR.CaseTenant = $null
         $script:IR.TenantId = $null
         $script:IR.TenantSelectionValidated = $true
         $script:IR.TargetUpn = $null
@@ -396,6 +403,9 @@ Describe 'Portable input and path handling' {
 }
 
 Describe 'Audit and live execution boundaries' {
+    BeforeEach {
+        Mock Assert-IRLiveIdentity { [pscustomobject]@{TenantId='tenant'; Operator='operator'} }
+    }
     It 'does not execute a tenant operation in Audit mode' {
         $marker = [pscustomobject]@{ Executed = $false }
         $result = Invoke-IRChange -Target 'test' -Action 'test mutation' -Operation {
@@ -878,6 +888,224 @@ Describe 'Service pagination and completeness markers' {
         $script:IR.Results.UnifiedAuditMetadata.Pages | Should -Be 3
         $script:IR.Results.UnifiedAuditMetadata.Incomplete | Should -BeTrue
         Should -Invoke Search-UnifiedAuditLog -Times 3 -Exactly
+    }
+}
+
+Describe 'Service session agreement' {
+    BeforeEach {
+        $script:IR.Connections.Graph = $true
+        $script:IR.Connections.Exchange = $true
+        $script:tenant = '11111111-1111-1111-1111-111111111111'
+        $script:other = '22222222-2222-2222-2222-222222222222'
+        $script:exchangeTenant = $script:tenant
+        $script:exchangeAccount = 'analyst@example.com'
+        Mock Get-MgContext {
+            [pscustomobject]@{ AuthType='Delegated'; TenantId=$script:tenant; Account='analyst@example.com'; Scopes=@('User.Read.All') }
+        }
+        Mock Get-ConnectionInformation {
+            [pscustomobject]@{ State='Connected'; TenantID=$script:exchangeTenant; UserPrincipalName=$script:exchangeAccount; IsEopSession=$false }
+        }
+    }
+
+    It 'exposes session details and compares the normalized tenant IDs' {
+        $rows = @(Get-IRServiceIdentity)
+        $rows.Count | Should -Be 2
+        $rows[0].Permissions | Should -Match 'User.Read.All'
+        (Assert-IRLiveIdentity).TenantId | Should -Be $script:tenant
+    }
+
+    It 'rejects cached sessions from two organizations' {
+        $script:exchangeTenant = $script:other
+        { Assert-IRLiveIdentity } | Should -Throw '*mismatch*'
+    }
+
+    It 'rejects a missing operator and an unresolved session' {
+        $script:exchangeAccount = ''
+        { Assert-IRLiveIdentity } | Should -Throw '*resolved*'
+        Mock Get-ConnectionInformation { throw 'Unavailable' }
+        { Assert-IRLiveIdentity } | Should -Throw '*resolved*'
+    }
+
+    It 'refuses a case tenant switch and an unexpected configured GUID' {
+        $script:IR.CaseTenant = $script:other
+        { Assert-IRLiveIdentity } | Should -Throw '*case*'
+        $script:IR.CaseTenant = $null
+        $script:IR.TenantId = $script:other
+        { Assert-IRLiveIdentity } | Should -Throw '*configured*'
+    }
+
+    It 'blocks a changed identity during exact confirmation before the mutation' {
+        $script:IR.Mode = 'Live'
+        Mock Read-Host { $script:exchangeAccount = 'other@example.com'; 'YES' }
+        $script:executed = $false
+        { Invoke-IRChange -Target 'test' -Action 'test' -Operation { $script:executed = $true } -ExactConfirmation 'YES' -Confirm:$false } | Should -Throw '*mismatch*'
+        $script:executed | Should -BeFalse
+    }
+}
+
+Describe 'Collection window recovery' {
+    BeforeEach {
+        Mock Connect-IRExchange {}
+        Mock Assert-IRCommand {}
+        $script:upn = 'user@example.com'
+    }
+
+    It 'detects a query ceiling exactly on a ten-day boundary' {
+        Mock Get-MessageTraceV2 {}
+        $null = Get-IRMessageTrace -UserPrincipalName $script:upn -DaysBack 12 -Direction Sent -MaximumQueries 1
+        $script:IR.Windows[-1].Reason | Should -Be 'Query limit'
+        $script:IR.Results.MessageTraceMetadata.Incomplete | Should -BeTrue
+        $null = Get-IRMessageTrace -UserPrincipalName $script:upn -DaysBack 2 -Direction Sent -MaximumQueries 1
+        $script:IR.Windows[-1].Status | Should -Be 'Empty'
+        $null = Get-IRMessageTrace -UserPrincipalName $script:upn -DaysBack 2 -Direction Both -MaximumQueries 1
+        $script:IR.Windows[-1].Status | Should -Be 'Partial'
+    }
+
+    It 'records an unavailable service separately from an empty response' {
+        Mock Search-UnifiedAuditLog { throw 'Access denied' }
+        { Search-IRUnifiedAuditLog -UserIds $script:upn } | Should -Throw '*denied*'
+        $script:IR.Windows[-1].Status | Should -Be 'Unavailable'
+        Mock Search-UnifiedAuditLog {}
+        $null = Search-IRUnifiedAuditLog -UserIds $script:upn
+        $script:IR.Windows[-1].Status | Should -Be 'Empty'
+    }
+
+    It 'reports a stuck cursor and the returned timestamp range' {
+        $script:received = [datetime]::UtcNow.AddHours(-1)
+        Mock Get-MessageTraceV2 {
+            [pscustomobject]@{Received=$script:received;RecipientAddress='user@example.com';MessageTraceId='m';MessageId='m'}
+        }
+        $null = Get-IRMessageTrace -UserPrincipalName $script:upn -DaysBack 1 -Direction Sent -PageSize 1
+        $script:IR.Windows[-1].Reason | Should -Be 'Repeated cursor'
+        $script:IR.Windows[-1].FirstRecordUtc | Should -Be $script:received.ToString('o')
+        $script:IR.Windows[-1].Records | Should -Be 1
+    }
+
+    It 'preserves scope, rejects expansion and exports retries separately' {
+        $null = New-IRTestCase
+        $script:IR.TenantId = 'tenant'
+        Mock Assert-IRLiveIdentity { [pscustomobject]@{ TenantId='tenant';Operator='analyst@example.com' } }
+        Mock Search-UnifiedAuditLog { [pscustomobject]@{Identity='one';CreationDate=[datetime]::UtcNow} }
+        $null = Search-IRUnifiedAuditLog -UserIds $script:upn -DaysBack 1 -RecordType ExchangeAdmin -MaximumResults 1
+        $script:IR.Windows[0].Reason | Should -Be 'Result limit'
+        { Resume-IRCollection -Id 1 -StartDateUtc ([datetime]::UtcNow.AddDays(-2)) } | Should -Throw '*inside*'
+        $original = $script:IR.Recovery[1]
+        $retry = Resume-IRCollection -Id 1 -StartDateUtc $original.From.AddHours(2) -Confirm:$false
+        $retry.Records | Should -Be 1
+        $retry.Export | Should -Exist
+        $script:IR.Windows.Count | Should -Be 2
+        Should -Invoke Search-UnifiedAuditLog -ParameterFilter {
+            $StartDate -eq $original.From.AddHours(2) -and $RecordType -eq 'ExchangeAdmin' -and $UserIds[0] -eq $script:upn
+        }
+        $script:IR.TenantId = 'another'
+        { Resume-IRCollection -Id 1 } | Should -Throw '*case and tenant*'
+    }
+
+    It 'escapes evidence values and includes limits in the report' {
+        Mock Search-UnifiedAuditLog {}
+        $null = Search-IRUnifiedAuditLog -UserIds '<script>' -Operations 'A&B'
+        $html = (ConvertTo-IRCoverageHtml) -join ''
+        $html | Should -Match '&lt;script&gt;'
+        $html | Should -Match 'A&amp;B'
+        $html | Should -Match '50000'
+    }
+}
+
+Describe 'Signed account status plans' {
+    BeforeAll {
+        $script:requesterKey = [Security.Cryptography.RSA]::Create(2048)
+        $script:approverKey = [Security.Cryptography.RSA]::Create(2048)
+    }
+    AfterAll {
+        $script:requesterKey.Dispose()
+        $script:approverKey.Dispose()
+    }
+    BeforeEach {
+        $null = New-IRTestCase
+        $script:IR.Mode = 'Live'
+        $script:IR.SignInPolicy = [pscustomobject]@{
+            TenantId='11111111-1111-1111-1111-111111111111'
+            Requester=@{Account='requester@example.com';PublicKey=[Convert]::ToBase64String($script:requesterKey.ExportSubjectPublicKeyInfo())}
+            Approver=@{Account='approver@example.com';PublicKey=[Convert]::ToBase64String($script:approverKey.ExportSubjectPublicKeyInfo())}
+        }
+        $script:person = [pscustomobject]@{Id='22222222-2222-2222-2222-222222222222';UserPrincipalName='target@example.com';AccountEnabled=$true}
+        Mock Get-IRGraphUser { $script:person }
+        Mock Get-MgUser { $script:person }
+        Mock Update-MgUser {}
+        Mock Connect-IRGraph {}
+        Mock Assert-IRLiveIdentity { [pscustomobject]@{TenantId=$script:IR.SignInPolicy.TenantId;Operator='requester@example.com'} }
+        $null = New-IREvidenceManifest -Confirm:$false
+        $script:request = New-IRSignInRequest -Action Block -RequesterKey $script:requesterKey
+        $script:plan = Read-IRSignInRequest $script:request
+        Mock Read-Host { "APPROVE $($script:plan.Id)" }
+        $script:approval = Approve-IRSignInRequest -Request $script:request -ApproverKey $script:approverKey
+        Mock Read-Host { 'BLOCK target@example.com' }
+    }
+    It 'binds both signatures, writes a single-use receipt and logs success' {
+        Set-IRUserSignIn -Action Block -Approval $script:approval -Confirm:$false
+        Should -Invoke Update-MgUser -Times 1 -Exactly -ParameterFilter { $UserId -eq $script:person.Id -and -not $AccountEnabled }
+        $script:IR.ActionLog[-1].Details.Approval.Id | Should -Be $script:plan.Id
+        { Set-IRUserSignIn -Action Block -Approval $script:approval -Confirm:$false } | Should -Throw '*consumed*'
+        (Test-IRActionLogChain).Valid | Should -BeTrue
+    }
+    It 'rejects a missing authorization, changed action, altered payload and wrong signer' {
+        { Set-IRUserSignIn -Action Block -Confirm:$false } | Should -Throw '*two-person*'
+        { Set-IRUserSignIn -Action Unblock -Approval $script:approval -Confirm:$false } | Should -Throw '*changed*'
+        $script:approval.ApprovalSignature = $script:approval.RequestSignature
+        { Read-IRSignInRequest $script:approval -RequireApproval } | Should -Throw '*approver signature*'
+        $script:request.Payload = 'YWJj'
+        { Read-IRSignInRequest $script:request } | Should -Throw '*requester signature*'
+        Should -Not -Invoke Update-MgUser
+    }
+    It 'rejects self approval and honors explicit refusal' {
+        Mock Read-Host { 'NO' }
+        { Approve-IRSignInRequest $script:request $script:approverKey } | Should -Throw '*refused*'
+        $script:IR.SignInPolicy.Approver.Account = 'requester@example.com'
+        { Read-IRSignInRequest $script:request } | Should -Throw '*distinct*'
+    }
+    It 'rejects an expired plan even with a valid requester signature' {
+        $script:plan.Created -= 1900
+        $script:plan.Expires -= 1900
+        $bytes = [Text.Encoding]::UTF8.GetBytes(($script:plan | ConvertTo-Json -Compress))
+        $script:request.Payload = [Convert]::ToBase64String($bytes)
+        $script:request.RequestSignature = [Convert]::ToBase64String($script:requesterKey.SignData($bytes, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pss))
+        { Read-IRSignInRequest $script:request } | Should -Throw '*Expired*'
+    }
+    It 'rejects requests signed with a different key and rejects duplicate public keys' {
+        { New-IRSignInRequest -Action Block -RequesterKey $script:approverKey } | Should -Throw '*requester signature*'
+        $script:IR.SignInPolicy.Approver.PublicKey = $script:IR.SignInPolicy.Requester.PublicKey
+        { Read-IRSignInRequest $script:request } | Should -Throw '*distinct*'
+    }
+
+    It 'rejects a valid request for the wrong case or object' {
+        $script:person.Id = '33333333-3333-3333-3333-333333333333'
+        { Set-IRUserSignIn -Action Block -Approval $script:approval -Confirm:$false } | Should -Throw '*changed*'
+        $script:person.Id = $script:plan.ObjectId
+        $script:IR.CaseId = 'unrelated'
+        { Set-IRUserSignIn -Action Block -Approval $script:approval -Confirm:$false } | Should -Throw '*changed*'
+        Should -Not -Invoke Update-MgUser
+    }
+
+    It 'blocks changed evidence and stale target state before mutation' {
+        Mock Get-MgUser { [pscustomobject]@{Id=$script:person.Id;UserPrincipalName=$script:person.UserPrincipalName;AccountEnabled=$false} }
+        { Set-IRUserSignIn -Action Block -Approval $script:approval -Confirm:$false } | Should -Throw '*changed*'
+        Set-Content -LiteralPath (Join-Path $script:IR.CasePath 'late.txt') -Value changed
+        { Set-IRUserSignIn -Action Block -Approval $script:approval -Confirm:$false } | Should -Throw '*manifest*'
+        Should -Not -Invoke Update-MgUser
+    }
+    It 'consumes a failed operation and prevents replay after a partial failure' {
+        Mock Update-MgUser { throw 'synthetic failure' }
+        { Set-IRUserSignIn -Action Block -Approval $script:approval -Confirm:$false } | Should -Throw '*synthetic failure*'
+        $script:IR.ActionLog[-1].Status | Should -Be 'Error'
+        { Set-IRUserSignIn -Action Block -Approval $script:approval -Confirm:$false } | Should -Throw '*consumed*'
+        Should -Invoke Update-MgUser -Exactly -Times 1
+    }
+    It 'does not consume an approved request during WhatIf or Audit mode' {
+        Set-IRUserSignIn -Action Block -Approval $script:approval -WhatIf
+        $script:IR.Mode = 'Audit'
+        Set-IRUserSignIn -Action Block -Approval $script:approval -Confirm:$false
+        Should -Not -Invoke Update-MgUser
+        Test-Path (Join-Path $script:IR.CasePath "approval-$($script:plan.Id).json") | Should -BeFalse
     }
 }
 

@@ -2,6 +2,14 @@
 
 All notable project changes are documented here.
 
+## 6.1.0 | 2026-12-16
+
+- Check connected Graph, Exchange and Purview tenant and operator identities before and after Live confirmation.
+- Add opt-in two-person signed approvals for account blocking and unblocking, including target-state revalidation and single-use case receipts.
+- Report trace and audit query windows, paging ceilings, timestamps and retry counts. Flag truncated windows and support separate read-only retries.
+- Verify Graph SDK parameter compatibility in the dependency smoke workflow.
+- Distribute a timestamped Fusion Authenticode script and deterministic package on GitHub.
+
 ## 6.0.0 | 2026-12-16
 
 - Record and review offline investigator handoffs with a case-bound journal and HTML report.
