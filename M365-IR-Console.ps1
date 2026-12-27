@@ -1,6 +1,6 @@
 <#PSScriptInfo
 
-.VERSION 6.1.0
+.VERSION 6.2.0
 
 .GUID 3d49185d-e43b-4ad0-8b87-78629275d00f
 
@@ -25,7 +25,7 @@
 .EXTERNALSCRIPTDEPENDENCIES
 
 .RELEASENOTES
-Validates service identity, reports evidence gaps, retries read-only windows and supports optional two-person account status approval.
+Adds sign-in identifiers, interaction status, status detail and available user agent data to identity exports. Updates CSV handling for PowerShell 7.7.
 
 .PRIVATEDATA
 
@@ -112,7 +112,7 @@ Validates service identity, reports evidence gaps, retries read-only windows and
     .\M365-IR-Console.ps1 -OfflineSelfTest
 
 .NOTES
-    Version: 6.1.0
+    Version: 6.2.0
     Target runtime: PowerShell 7.6+
     Tested runtime: PowerShell 7.7.0
     License: MIT
@@ -153,7 +153,7 @@ Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'Continue'
 
-$script:IRVersion = [version]'6.1.0'
+$script:IRVersion = [version]'6.2.0'
 $script:IRMinimumPowerShell = [version]'7.6.0'
 $script:IRScriptPath = $PSCommandPath
 $script:IRModuleCatalog = [ordered]@{
@@ -1209,7 +1209,7 @@ function Export-IRData {
 
     switch ($Format) {
         'Csv' {
-            $items | ConvertTo-IRCsvSafeObject | Export-Csv -LiteralPath $path -NoTypeInformation -Encoding utf8
+            $items | ConvertTo-IRCsvSafeObject | Export-Csv -LiteralPath $path -Encoding utf8
         }
         'Json' {
             $items | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $path -Encoding utf8
@@ -4516,6 +4516,12 @@ function Get-IRUserSignInLog {
         $location = Get-IRProperty -InputObject $signIn -Name 'Location'
         $geo = Get-IRProperty -InputObject $location -Name 'GeoCoordinates'
         $ip = [string](Get-IRProperty -InputObject $signIn -Name 'IpAddress')
+        # The v1.0 response may omit the user agent. Never infer it from the browser or client app.
+        $agent = Get-IRProperty -InputObject $signIn -Name 'UserAgent'
+        if ([string]::IsNullOrWhiteSpace($agent)) {
+            $additional = Get-IRProperty -InputObject $signIn -Name 'AdditionalProperties'
+            $agent = Get-IRProperty -InputObject $additional -Name 'userAgent'
+        }
         [pscustomobject][ordered]@{
             CreatedDateTime = Get-IRProperty -InputObject $signIn -Name 'CreatedDateTime'
             UserPrincipalName = [string](Get-IRProperty -InputObject $signIn -Name 'UserPrincipalName')
@@ -4543,6 +4549,12 @@ function Get-IRUserSignInLog {
             FailureReason = [string](Get-IRProperty -InputObject $status -Name 'FailureReason')
             CorrelationId = [string](Get-IRProperty -InputObject $signIn -Name 'CorrelationId')
             SignInId = [string](Get-IRProperty -InputObject $signIn -Name 'Id')
+            UserId = [string](Get-IRProperty -InputObject $signIn -Name 'UserId')
+            AppId = [string](Get-IRProperty -InputObject $signIn -Name 'AppId')
+            ResourceId = [string](Get-IRProperty -InputObject $signIn -Name 'ResourceId')
+            IsInteractive = Get-IRProperty -InputObject $signIn -Name 'IsInteractive'
+            StatusAdditionalDetails = [string](Get-IRProperty -InputObject $status -Name 'AdditionalDetails')
+            UserAgent = [string]$agent
         }
     }
     $script:IR.Results.SignIns = @($rows)
@@ -6005,7 +6017,7 @@ function New-IRAxiomImportPackage {
         if ($records.Count -eq 0) { continue }
         $path = Join-Path -Path $directory -ChildPath $mapping.File
         if ($PSCmdlet.ShouldProcess($path, 'Write normalized CSV for analyst-tool import')) {
-            $records | Select-Object -Property $mapping.Fields | ConvertTo-IRCsvSafeObject | Export-Csv -LiteralPath $path -NoTypeInformation -Encoding utf8
+            $records | Select-Object -Property $mapping.Fields | ConvertTo-IRCsvSafeObject | Export-Csv -LiteralPath $path -Encoding utf8
         }
         $created.Add($path)
     }
@@ -6063,7 +6075,7 @@ function New-IREvidenceManifest {
     }
     if ($PSCmdlet.ShouldProcess($jsonPath, 'Write SHA-256 evidence manifests')) {
         $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $jsonPath -Encoding utf8
-        @($rows) | ConvertTo-IRCsvSafeObject | Export-Csv -LiteralPath $csvPath -NoTypeInformation -Encoding utf8
+        @($rows) | ConvertTo-IRCsvSafeObject | Export-Csv -LiteralPath $csvPath -Encoding utf8
     }
     Write-IRSuccess "Sealed $(@($rows).Count) file(s) in the SHA-256 manifest."
     return [pscustomobject]@{ JsonPath = $jsonPath; CsvPath = $csvPath; FileCount = @($rows).Count; Files = @($rows) }

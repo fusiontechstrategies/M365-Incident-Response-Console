@@ -2,6 +2,12 @@
 
 All notable project changes are documented here.
 
+## 6.2.0 | 2026-12-27
+
+- Append user, application and resource IDs, interaction status, status details and any returned user agent to the sign-in CSV. Preserve missing values without inferring a client or changing permissions.
+- Use the default PowerShell 7 CSV format to avoid the obsolete NoTypeInformation warning on newer runtimes.
+- Refresh packaging and test tools, and cover missing fields, CSV escaping and read-only sign-in permissions in offline tests.
+
 ## 6.1.0 | 2026-12-16
 
 - Check connected Graph, Exchange and Purview tenant and operator identities before and after Live confirmation.
