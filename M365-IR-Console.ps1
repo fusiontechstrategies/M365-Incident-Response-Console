@@ -4606,7 +4606,7 @@ function ConvertFrom-IRWindowsEvent {
         Utc=$stamp; Source='Security'; RecordId=$record; Activity=$action; Match=$match; Account=$account
         SubjectId=$sid; Role='Target'; Actor=$fields['SubjectUserName']; Computer=$computer
         Caller=$caller; IP=$fields['IpAddress']; Type=$kind; Status=$fields['Status']; SubStatus=$fields['SubStatus']
-        LogonType=$fields['LogonType']; CorrelationId=$null; App=$null; UserAgent=$null
+        LogonType=$fields['LogonType']; IsInteractive=$null; CorrelationId=$null; App=$null; UserAgent=$null
         Raw=$Event.OuterXml
     }
 }
@@ -4631,6 +4631,90 @@ function Read-IRSecurityEvent {
         }
     } catch {
         if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound,*') { throw }
+    }
+}
+
+function Get-IRHybridMatch {
+    param($Identity,$ObjectId,$Upn)
+    if ($ObjectId) {
+        if ([string]$ObjectId -eq $Identity.UserId) { return 'Object ID' }
+        return
+    }
+    if ($Upn -and [string]$Upn -eq $Identity.UPN) { return 'UPN candidate' }
+}
+
+function ConvertFrom-IREntraEvent {
+    param(
+        [Parameter(Mandatory)]$Record,
+        [Parameter(Mandatory)]$Identity,
+        [ValidateSet('SignIns','NonInteractiveSignIns','DirectoryAudit')][string]$Source
+    )
+    foreach ($field in 'tenantId','aadTenantId','resourceTenantId') {
+        $tenant = [string](Get-IRProperty $Record $field)
+        if ($tenant -and $tenant -ne $Identity.TenantId) { throw 'Event tenant mismatch. Verify the source tenant.' }
+    }
+    $key = [string](Get-IRProperty $Record id)
+    if ([string]::IsNullOrWhiteSpace($key)) { throw 'Missing Entra event ID.' }
+    $role = 'Target'
+    $actor = $null
+    $upn = $null
+    $id = $null
+    $match = $null
+    if ($Source -eq 'DirectoryAudit') {
+        $time = ConvertTo-IRHybridUtc (Get-IRProperty $Record activityDateTime)
+        $initiator = Get-IRProperty $Record initiatedBy
+        $user = Get-IRProperty $initiator user
+        $actor = Get-IRProperty $user userPrincipalName
+        $actorId = Get-IRProperty $user id
+        $actorMatch = Get-IRHybridMatch $Identity $actorId $actor
+        $ip = Get-IRProperty $user ipAddress
+        if (!$actor) { $actor = Get-IRProperty (Get-IRProperty $initiator app) displayName }
+        foreach ($target in @(Get-IRProperty $Record targetResources)) {
+            $targetId = Get-IRProperty $target id
+            $name = Get-IRProperty $target userPrincipalName
+            $strength = Get-IRHybridMatch $Identity $targetId $name
+            if ($strength) {
+                $match = $strength; $id = $targetId; $upn = $name
+                if ($match -eq 'Object ID') { break }
+            }
+        }
+        if ($match -and $actorMatch) { $role = 'Target and actor' }
+        if (!$match -and $actorMatch) {
+            $role = 'Actor only'; $match = $actorMatch; $id = $actorId; $upn = $actor
+        }
+        if (!$match) { return }
+        $operation = [string](Get-IRProperty $Record activityDisplayName)
+        $status = [string](Get-IRProperty $Record result)
+        $detail = Get-IRProperty $Record resultReason
+        $activity = if ($operation -in @('Reset password (by admin)','Reset password (self-service)','Reset password')) {
+            if ($role -eq 'Actor only') { 'Reset initiated for another or unknown target' }
+            elseif ($status -eq 'success') { 'Reset completed' }
+            elseif ($status -eq 'failure') { 'Reset failed' }
+            else { 'Reset outcome unknown' }
+        } elseif ($operation -match 'password reset flow activity progress') { 'Reset step' }
+        elseif ($operation -match 'security info|authentication method') { 'Authentication method activity' }
+        else { 'Directory audit' }
+    } else {
+        $time = ConvertTo-IRHybridUtc (Get-IRProperty $Record createdDateTime)
+        $id = Get-IRProperty $Record userId
+        $upn = Get-IRProperty $Record userPrincipalName
+        $match = Get-IRHybridMatch $Identity $id $upn
+        if (!$match) { return }
+        $ip = Get-IRProperty $Record ipAddress
+        $state = Get-IRProperty $Record status
+        $status = [string](Get-IRProperty $state errorCode)
+        $detail = Get-IRProperty $state failureReason
+        $operation = 'Sign-in'
+        $activity = if ($status -eq '0') { 'Sign-in succeeded' }
+            elseif ($status -match '^[1-9][0-9]*$') { 'Sign-in failed or interrupted' }
+            else { 'Sign-in outcome unknown' }
+    }
+    [pscustomobject]@{
+        Utc=$time.ToString('o'); Source=$Source; RecordId=$key; Activity=$activity; Match=$match; Account=$upn
+        SubjectId=$id; Role=$role; Actor=$actor; Computer=$null; Caller=$null; IP=$ip; Type=$operation
+        Status=$status; SubStatus=$detail; LogonType=$null; IsInteractive=Get-IRProperty $Record isInteractive
+        CorrelationId=Get-IRProperty $Record correlationId; App=Get-IRProperty $Record appDisplayName
+        UserAgent=Get-IRProperty $Record userAgent; Raw=$Record
     }
 }
 

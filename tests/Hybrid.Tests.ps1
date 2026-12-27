@@ -89,3 +89,55 @@ Describe 'Windows event evidence' {
         if (!$IsWindows) { { Read-IRSecurityEvent -Path 'saved.evtx' -Start '2026-01-02' -End '2026-01-03' } | Should -Throw '*Windows*' }
     }
 }
+
+Describe 'Entra audit and sign-ins' {
+    BeforeEach {
+        New-HybridFixture
+        $script:change = @{
+            id='audit1'; activityDateTime='2026-02-02T04:00:00Z'; result='success'
+            activityDisplayName='Self-service password reset flow activity progress'
+            initiatedBy=@{user=@{id='support-id';userPrincipalName='support@example.org'}}
+            targetResources=@(@{id=$script:user.id;userPrincipalName='old@example.org'})
+        }
+        $script:login = @{
+            id='login1'; createdDateTime='2026-02-02T04:10:00Z'; userId=$script:user.id
+            userPrincipalName=$script:identity.UPN; status=@{errorCode=0}; isInteractive=$false
+            authenticationDetails=@(@{succeeded=$true}); conditionalAccessStatus='notApplied'
+        }
+    }
+    It 'separates flow progress, terminal resets, failed changes and method events' {
+        (ConvertFrom-IREntraEvent $script:change $script:identity DirectoryAudit).Activity | Should -Be 'Reset step'
+        $script:change.activityDisplayName='Reset password (by admin)'
+        $row = ConvertFrom-IREntraEvent $script:change $script:identity DirectoryAudit
+        $row.Activity | Should -Be 'Reset completed'
+        $row.Actor | Should -Be 'support@example.org'
+        $row.Match | Should -Be 'Object ID'
+        $script:change.result='failure'
+        (ConvertFrom-IREntraEvent $script:change $script:identity DirectoryAudit).Activity | Should -Be 'Reset failed'
+        $script:change.activityDisplayName='User registered security info'
+        (ConvertFrom-IREntraEvent $script:change $script:identity DirectoryAudit).Activity | Should -Be 'Authentication method activity'
+    }
+    It 'does not describe the administrator as the reset target' {
+        $script:change.activityDisplayName='Reset password (by admin)'
+        $script:change.initiatedBy.user.id=$script:identity.UserId
+        $script:change.targetResources=@(@{id='different';userPrincipalName=$script:identity.UPN})
+        $row = ConvertFrom-IREntraEvent $script:change $script:identity DirectoryAudit
+        $row.Role | Should -Be 'Actor only'
+        $row.Activity | Should -Not -Be 'Reset completed'
+    }
+    It 'retains original authentication and CA context and disambiguates sign-ins' {
+        $row=ConvertFrom-IREntraEvent $script:login $script:identity NonInteractiveSignIns
+        $row.Activity | Should -Be 'Sign-in succeeded'
+        $row.Raw.conditionalAccessStatus | Should -Be 'notApplied'
+        $row.Raw.authenticationDetails[0].succeeded | Should -BeTrue
+        $script:login.userId='different'
+        ConvertFrom-IREntraEvent $script:login $script:identity SignIns | Should -BeNullOrEmpty
+        $script:login.userId=$null
+        $script:login.status=$null
+        $row=ConvertFrom-IREntraEvent $script:login $script:identity SignIns
+        $row.Match | Should -Be 'UPN candidate'
+        $row.Activity | Should -Be 'Sign-in outcome unknown'
+        $script:login.tenantId='different'
+        { ConvertFrom-IREntraEvent $script:login $script:identity SignIns } | Should -Throw '*tenant*'
+    }
+}
