@@ -8,6 +8,7 @@ BeforeAll {
     function script:Get-MgUser { [CmdletBinding()] param([string]$UserId, [string[]]$Property) }
     function script:Update-MgUser { [CmdletBinding()] param([string]$UserId, [bool]$AccountEnabled) }
     function script:Get-MgContext { [CmdletBinding()] param() }
+    function script:Get-MgAuditLogSignIn { [CmdletBinding()] param([string]$Filter, [switch]$All) }
     function script:Connect-MgGraph {
         [CmdletBinding()]
         param(
@@ -562,6 +563,52 @@ Describe 'Graph scope safety' {
         Should -Invoke Invoke-IRChange -Times 2 -Exactly
         Test-IRGraphWriteScope -Scope 'User.EnableDisableAccount.All' | Should -BeTrue
         { ConvertTo-IRAuditGraphScope -Scopes @('User.ReadUpdate.All') } | Should -Throw '*no reviewed*'
+    }
+
+    It 'preserves sign-in identifiers and interaction status in the CSV without requesting new scopes' {
+        $null = New-IRTestCase
+        Mock Connect-IRGraph {}
+        Mock Assert-IRCommand {}
+        Mock Get-MgAuditLogSignIn {
+            [pscustomobject]@{
+                Id='event-1'; UserId='user-1'; AppId='app-1'; ResourceId='resource-1'
+                IsInteractive=$false; Status=@{ ErrorCode=0; AdditionalDetails='previous claim' }
+                AdditionalProperties=@{userAgent='SyntheticClient/1.0'}
+            }
+            [pscustomobject]@{Id='event-2'; IsInteractive=$true; UserAgent='=Synthetic'; AdditionalProperties=@{userAgent='fallback'}}
+        }
+        $rows = @(Get-IRUserSignInLog -UserPrincipalName 'user@example.com')
+        $file = Export-IRData -Data $rows -BaseName 'SignIns' -Subdirectory 'Identity'
+        $saved = @(Import-Csv -LiteralPath $file)
+        $saved.Count | Should -Be 2
+        $saved[0].SignInId | Should -Be 'event-1'
+        $saved[0].UserId | Should -Be 'user-1'
+        $saved[0].AppId | Should -Be 'app-1'
+        $saved[0].ResourceId | Should -Be 'resource-1'
+        $saved[0].IsInteractive | Should -Be 'False'
+        $saved[0].ErrorCode | Should -Be '0'
+        $saved[0].StatusAdditionalDetails | Should -Be 'previous claim'
+        $saved[0].UserAgent | Should -Be 'SyntheticClient/1.0'
+        $saved[1].IsInteractive | Should -Be 'True'
+        $saved[1].UserAgent | Should -Be "'=Synthetic"
+        Should -Invoke Connect-IRGraph -Times 1 -Exactly -ParameterFilter {
+            $Scopes.Count -eq 2 -and 'AuditLog.Read.All' -in $Scopes -and 'User.Read.All' -in $Scopes
+        }
+        Should -Invoke Get-MgAuditLogSignIn -Times 1 -Exactly -ParameterFilter { $All -and $Filter -like "*user@example.com*" }
+    }
+
+    It 'keeps missing sign-in context distinct from false and does not fabricate a user agent' {
+        Mock Connect-IRGraph {}
+        Mock Assert-IRCommand {}
+        Mock Add-IRActionLog {}
+        Mock Get-MgAuditLogSignIn {
+            [pscustomobject]@{Id='event-3'; ClientAppUsed='Browser'; DeviceDetail=@{Browser='Example'}}
+        }
+        $row = Get-IRUserSignInLog -UserPrincipalName 'user@example.com'
+        $row.SignInId | Should -Be 'event-3'
+        $row.IsInteractive | Should -BeNullOrEmpty
+        $row.UserAgent | Should -BeNullOrEmpty
+        $row.StatusAdditionalDetails | Should -BeNullOrEmpty
     }
 
     It 'reads delegated OAuth grants with the supported directory permission and paging' {

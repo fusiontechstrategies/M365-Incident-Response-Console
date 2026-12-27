@@ -1,4 +1,12 @@
-# v6.1 operator guide
+# v6.2 operator guide
+
+## Comparing sign-in evidence
+
+In Audit mode, use **2 → 2** to verify the connected tenant and investigator. Then use **6 → 11** to export identity data. Check the collection errors and the time range before interpreting an empty result. **6 → 5** displays sign-ins without exporting the identity investigation.
+
+Version 6.2 appends `UserId`, `AppId`, `ResourceId`, `IsInteractive`, `StatusAdditionalDetails` and `UserAgent` to the sign-in CSV. Use `SignInId` to find the original event and compare the tenant, timestamp and identifiers. A missing interaction flag stays blank. The console preserves a user agent only when the response supplies it. The [Graph v1.0 sign-in resource](https://learn.microsoft.com/en-us/graph/api/resources/signin?view=graph-rest-1.0) does not guarantee that field.
+
+For a full investigation, check interactive and non-interactive records separately in Entra. Review authentication steps and applied policies on the original event. An absent value cannot establish that a client, prompt or policy was absent.
 
 ## Before a live change
 
