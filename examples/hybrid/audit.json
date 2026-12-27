@@ -1,0 +1,18 @@
+[
+  {
+    "id": "step-1",
+    "activityDateTime": "2026-02-01T10:10:00Z",
+    "activityDisplayName": "Self-service password reset flow activity progress",
+    "result": "success",
+    "initiatedBy": {"user": {"id":"22222222-2222-2222-2222-222222222222"}},
+    "targetResources": [{"id":"22222222-2222-2222-2222-222222222222","userPrincipalName":"case@example.org"}]
+  },
+  {
+    "id": "reset-1",
+    "activityDateTime": "2026-02-01T10:20:00Z",
+    "activityDisplayName": "Reset password (by admin)",
+    "result": "success",
+    "initiatedBy": {"user": {"id":"33333333-3333-3333-3333-333333333333","userPrincipalName":"support@example.org"}},
+    "targetResources": [{"id":"22222222-2222-2222-2222-222222222222","userPrincipalName":"case@example.org"}]
+  }
+]

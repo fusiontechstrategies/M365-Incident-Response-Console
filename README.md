@@ -19,6 +19,12 @@ M365 Incident Response Console is a one-file PowerShell application for Microsof
 
 The application starts in **Audit mode**. Audit mode blocks every tenant mutation and replaces reviewed Microsoft Graph write scopes with read-only scopes. **Live mode** must be selected explicitly, and every tenant-changing operation passes through a common gateway with `ShouldProcess`, an exact typed confirmation, and durable case logging.
 
+### Hybrid identity investigation in the development source
+
+The [offline hybrid walkthrough](docs/hybrid.md) correlates a Windows lockout, a reset and subsequent access in one UTC timeline. **6 → 12** is available in the development source only. The signed v6.2.0 download does not include this preview. Use the supplied synthetic case to see why a matching username behind a shared gateway can be misleading.
+
+When an investigator selects Graph lookup, the console checks any supplied snapshot against the live object ID and synchronized SID. A disagreement stops collection. Conflicting versions of an event stay together for review. Check **Partial** sources for unresolvable identities and records in the wrong sign-in export before drawing conclusions.
+
 ## Upgrading to v6.2
 
 Choose **6 → 11** in Audit mode to export identity evidence. The sign-in CSV appends six columns for matching events across data sources. If your importer requires an exact column count, update it before processing new exports. A blank user agent or interaction flag means the value was unavailable. See the [operator guide](docs/operator-safety.md) for field names and coverage limits.
@@ -270,7 +276,7 @@ Audit mode replaces each reviewed write scope with a read-only alternative. An u
 The current source tree is validated with:
 
 - 22 deterministic built-in offline self-tests
-- 106 Pester regression tests discovered, with platform-specific skips, pinned to Pester 6.3.0 in CI
+- 128 Pester regression tests discovered in the development tree, with platform-specific skips, pinned to Pester 6.3.0 in CI
 - PowerShell parser validation
 - PSScriptAnalyzer 1.25.0 with zero warning or error findings across every production PowerShell script
 - Mutation-gateway and exact-confirmation AST checks

@@ -1,0 +1,14 @@
+[
+  {
+    "id": "signin-1",
+    "createdDateTime": "2026-02-01T10:24:00Z",
+    "userId": "22222222-2222-2222-2222-222222222222",
+    "userPrincipalName": "case@example.org",
+    "appDisplayName": "Example web app",
+    "isInteractive": true,
+    "ipAddress": "192.0.2.16",
+    "status": {"errorCode": 0},
+    "correlationId": "44444444-4444-4444-4444-444444444444",
+    "conditionalAccessStatus": "success"
+  }
+]
