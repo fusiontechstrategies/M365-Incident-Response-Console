@@ -27,11 +27,11 @@ if (-not (Test-Path -LiteralPath $destinationDirectory -PathType Container)) {
     $null = New-Item -ItemType Directory -Path $destinationDirectory
 }
 
-Import-Module Microsoft.PowerShell.PSResourceGet -RequiredVersion 1.2.0 -ErrorAction Stop
+Import-Module Microsoft.PowerShell.PSResourceGet -RequiredVersion 1.3.1 -ErrorAction Stop
 if (-not (Test-PSScriptFileInfo -Path $sourcePath)) {
     throw 'PSResourceGet rejected the PSScriptInfo metadata.'
 }
-Import-Module PowerShellGet -RequiredVersion 2.2.5 -ErrorAction Stop
+Import-Module PowerShellGet -RequiredVersion 2.2.6 -ErrorAction Stop
 $metadata = Test-ScriptFileInfo -Path $sourcePath
 
 $version = [version]$metadata.Version

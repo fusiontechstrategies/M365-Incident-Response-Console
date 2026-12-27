@@ -32,7 +32,7 @@ Gallery owner identity is separate from author and company metadata. The PowerSh
 
 ## Packaging result
 
-Use `Microsoft.PowerShell.PSResourceGet` 1.2.0 to validate, discover, and publish the package. Use the repository's deterministic package builder to construct the exact candidate. Do not use legacy `Publish-Script` to construct this package.
+Use `Microsoft.PowerShell.PSResourceGet` 1.3.1 to validate, discover, and publish the package. Use the repository's deterministic package builder to construct the exact candidate. Do not use legacy `Publish-Script` to construct this package.
 
 The legacy builder automatically indexed the console's internal functions and commands, producing a tag field beyond its 4,000-character warning threshold. The modern metadata path produced a focused 158-character tag field and no internal function names, but its raw package wrapper included changing timestamps and relationship identifiers. `New-DeterministicGalleryPackage.ps1` writes the same canonical five-entry package from the same source bytes.
 
@@ -45,7 +45,7 @@ pwsh -NoProfile -File .\scripts\Test-GalleryPackage.ps1 -OutputRoot $outputRoot
 
 Use an empty output directory. The validator:
 
-1. validates metadata with PSResourceGet 1.2.0
+1. validates metadata with PSResourceGet 1.3.1
 2. constructs the canonical package twice without public credentials
 3. requires both complete package SHA-256 digests to match
 4. rejects unsafe archive paths, extra files, and unexpected identity
@@ -53,7 +53,7 @@ Use an empty output directory. The validator:
 6. enforces the 4,000-character tag ceiling and rejects internal function tags
 7. publishes the inspected package to a temporary modern local repository and requires exact package-byte preservation
 8. discovers and saves the package through that repository
-9. validates metadata with PowerShellGet 2.2.5
+9. validates metadata with PowerShellGet 2.2.6
 10. discovers and saves the same package through a temporary legacy local repository
 11. confirms both saved scripts are byte-identical to source
 12. removes both temporary repository registrations
