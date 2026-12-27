@@ -45,9 +45,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Install-PSResource -Name Microsoft.PowerShell.PSResourceGet -Version 1.2.0 -Repository PSGallery -Scope CurrentUser -TrustRepository -AcceptLicense -Quiet
-          Install-PSResource -Name PowerShellGet -Version 2.2.5 -Repository PSGallery -Scope CurrentUser -TrustRepository -AcceptLicense -Quiet
-          Install-PSResource -Name Pester -Version 6.1.0 -Repository PSGallery -Scope CurrentUser -TrustRepository -AcceptLicense -Quiet
+          Install-PSResource -Name Microsoft.PowerShell.PSResourceGet -Version 1.3.1 -Repository PSGallery -Scope CurrentUser -TrustRepository -AcceptLicense -Quiet
+          Install-PSResource -Name PowerShellGet -Version 2.2.6 -Repository PSGallery -Scope CurrentUser -TrustRepository -AcceptLicense -Quiet
+          Install-PSResource -Name Pester -Version 6.3.0 -Repository PSGallery -Scope CurrentUser -TrustRepository -AcceptLicense -Quiet
           Install-PSResource -Name PSScriptAnalyzer -Version 1.25.0 -Repository PSGallery -Scope CurrentUser -TrustRepository -AcceptLicense -Quiet
 
       - name: Run built-in offline self-test
@@ -58,7 +58,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Import-Module Pester -RequiredVersion 6.1.0
+          Import-Module Pester -RequiredVersion 6.3.0
           $result = Invoke-Pester -Path ./tests -Output Detailed -PassThru
           if ($result.FailedCount -gt 0) {
               throw "$($result.FailedCount) Pester test(s) failed."

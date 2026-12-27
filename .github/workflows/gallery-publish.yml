@@ -92,8 +92,8 @@ jobs:
           $unsignedText = [IO.File]::ReadAllText($unsignedPath) -replace "`r`n", "`n"
           $unsignedFromPackage = ($signedText -split '(?m)^# SIG # Begin signature block$', 2)[0].TrimEnd("`n")
           if ($unsignedFromPackage -cne $unsignedText.TrimEnd("`n")) { throw 'The signed script differs from reviewed source.' }
-          Install-PSResource -Name Microsoft.PowerShell.PSResourceGet -Version 1.2.0 -Repository PSGallery -Scope CurrentUser -TrustRepository -AcceptLicense -Quiet
-          Install-PSResource -Name PowerShellGet -Version 2.2.5 -Repository PSGallery -Scope CurrentUser -TrustRepository -AcceptLicense -Quiet
+          Install-PSResource -Name Microsoft.PowerShell.PSResourceGet -Version 1.3.1 -Repository PSGallery -Scope CurrentUser -TrustRepository -AcceptLicense -Quiet
+          Install-PSResource -Name PowerShellGet -Version 2.2.6 -Repository PSGallery -Scope CurrentUser -TrustRepository -AcceptLicense -Quiet
           $rebuilt = Join-Path $dir 'rebuilt.nupkg'
           $null = & ./scripts/New-DeterministicGalleryPackage.ps1 -ScriptPath $script -ExpectedVersion $version -OutputPath $rebuilt
           if ((Get-FileHash -LiteralPath $rebuilt).Hash -ne $env:PACKAGE_SHA256) { throw 'Canonical package reconstruction changed the bytes.' }
@@ -104,7 +104,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if ([string]::IsNullOrWhiteSpace($env:PSGALLERY_API_KEY)) { throw 'The protected publishing credential is unavailable.' }
-          Import-Module Microsoft.PowerShell.PSResourceGet -RequiredVersion 1.2.0
+          Import-Module Microsoft.PowerShell.PSResourceGet -RequiredVersion 1.3.1
           $repository = Get-PSResourceRepository -Name PSGallery
           if ($repository.Uri.AbsoluteUri.TrimEnd('/') -cne 'https://www.powershellgallery.com/api/v2') {
               throw 'PSGallery does not resolve to the official publishing endpoint.'

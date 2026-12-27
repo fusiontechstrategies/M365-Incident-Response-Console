@@ -68,12 +68,12 @@ function Remove-ValidationRepository {
 }
 
 try {
-    Import-Module Microsoft.PowerShell.PSResourceGet -RequiredVersion 1.2.0 -ErrorAction Stop
+    Import-Module Microsoft.PowerShell.PSResourceGet -RequiredVersion 1.3.1 -ErrorAction Stop
     if (-not (Test-PSScriptFileInfo -Path $scriptPath)) {
         throw 'PSResourceGet rejected the PSScriptInfo metadata.'
     }
 
-    Import-Module PowerShellGet -RequiredVersion 2.2.5 -ErrorAction Stop
+    Import-Module PowerShellGet -RequiredVersion 2.2.6 -ErrorAction Stop
     $legacyInfo = Test-ScriptFileInfo -Path $scriptPath
     $version = $legacyInfo.Version.ToString()
     $packageName = "M365-IR-Console.$version.nupkg"

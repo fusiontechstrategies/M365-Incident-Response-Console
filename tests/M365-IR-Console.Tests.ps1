@@ -135,10 +135,10 @@ Describe 'Parser and static safety gates' {
     }
 
     It 'keeps Gallery metadata valid and synchronized with the application catalog' {
-        Import-Module Microsoft.PowerShell.PSResourceGet -RequiredVersion 1.2.0 -ErrorAction Stop
+        Import-Module Microsoft.PowerShell.PSResourceGet -RequiredVersion 1.3.1 -ErrorAction Stop
         Test-PSScriptFileInfo -Path $script:ScriptUnderTest | Should -BeTrue
 
-        Import-Module PowerShellGet -RequiredVersion 2.2.5 -ErrorAction Stop
+        Import-Module PowerShellGet -RequiredVersion 2.2.6 -ErrorAction Stop
         $metadata = Test-ScriptFileInfo -Path $script:ScriptUnderTest
         $metadata.Name | Should -BeExactly 'M365-IR-Console'
         $metadata.Version.ToString() | Should -BeExactly $script:IRVersion.ToString()

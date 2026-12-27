@@ -270,7 +270,7 @@ Audit mode replaces each reviewed write scope with a read-only alternative. An u
 The current source tree is validated with:
 
 - 22 deterministic built-in offline self-tests
-- 62 Pester regression tests, pinned to Pester 6.1.0 in CI
+- 104 Pester regression tests discovered, with platform-specific skips, pinned to Pester 6.3.0 in CI
 - PowerShell parser validation
 - PSScriptAnalyzer 1.25.0 with zero warning or error findings across every production PowerShell script
 - Mutation-gateway and exact-confirmation AST checks

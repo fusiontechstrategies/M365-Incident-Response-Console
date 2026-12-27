@@ -14,12 +14,12 @@ Contributions that improve safety, accuracy, service compatibility, evidence qua
 
 ## Local validation
 
-Use PowerShell 7.6 or later.
+Use PowerShell 7.6 or later. The metadata tests load PSResourceGet 1.3.1 and PowerShellGet 2.2.6 by exact version. See the [CI workflow](.github/workflows/ci.yml) for installation commands.
 
 ```powershell
 pwsh -File .\M365-IR-Console.ps1 -OfflineSelfTest
 
-Import-Module Pester -MinimumVersion 6.1.0
+Import-Module Pester -RequiredVersion 6.3.0
 $result = Invoke-Pester -Path .\tests -Output Detailed -PassThru
 if ($result.FailedCount -gt 0) { throw 'Pester tests failed.' }
 
