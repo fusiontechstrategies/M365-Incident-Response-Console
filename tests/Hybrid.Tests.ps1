@@ -141,3 +141,68 @@ Describe 'Entra audit and sign-ins' {
         { ConvertFrom-IREntraEvent $script:login $script:identity SignIns } | Should -Throw '*tenant*'
     }
 }
+
+Describe 'Hybrid timeline, gaps and sealing' {
+    BeforeEach {
+        New-HybridFixture
+        $null=Initialize-IRCase -ForceNew -Confirm:$false
+        $script:path=Join-Path $TestDrive 'plan.json'
+        $script:plan=@{tenantId=$script:user.tenantId;userPrincipalName=$script:identity.UPN;identity=$script:user
+            startUtc='2026-02-01T00:00:00Z'; endUtc='2026-02-02T00:00:00Z'
+            sources=@(@{kind='SignIns';file='a.json'},@{kind='SignIns';file='b.json'},
+                @{kind='DirectoryAudit';file='empty.json'},@{kind='WindowsXml';file='absent.xml'})}
+        $script:plan | ConvertTo-Json -Depth 8 | Set-Content $script:path
+        $script:record=@{id='a1';createdDateTime='2026-02-01T02:00:00Z';userId=$script:user.id
+            appDisplayName='=example';ipAddress='<unsafe>';status=@{errorCode=0}}
+        $script:record | ConvertTo-Json | Set-Content (Join-Path $TestDrive 'a.json')
+        '[]' | Set-Content (Join-Path $TestDrive 'empty.json')
+    }
+    It 'deduplicates overlaps, retains separate IDs and reports excluded, absent and empty sources' {
+        $copy=$script:record.Clone(); $copy.id='a2'
+        $late=$script:record.Clone(); $late.id='late'; $late.createdDateTime=$script:plan.endUtc
+        ConvertTo-Json -InputObject @($script:record,$copy,$late) -Depth 5 | Set-Content (Join-Path $TestDrive 'b.json')
+        $result=Export-IRHybridInvestigation $script:path
+        $result.UniqueEvents | Should -Be 2
+        $result.Coverage[1].Duplicates | Should -Be 1
+        $result.Coverage[2].Status | Should -Be Empty
+        $result.Coverage[3].Status | Should -Be Unavailable
+        $result.Missing | Should -Contain NonInteractiveSignIns
+        (Import-Csv $result.Csv)[0].App | Should -Be "'=example"
+        $page=New-IRCaseReport
+        $html=Get-Content $page -Raw
+        $html | Should -Match '&lt;unsafe&gt;'
+        $html | Should -Not -Match '<unsafe>'
+        $null=New-IREvidenceManifest
+        (Test-IREvidenceManifest).IsValid | Should -BeTrue
+        Add-Content $result.Json 'changed'
+        (Test-IREvidenceManifest).IsValid | Should -BeFalse
+    }
+    It 'flags incomplete, unreadable and wrong-tenant data and preserves failed sources' {
+        $script:record.tenantId='other'
+        ConvertTo-Json -InputObject @($script:record,$script:record) -Depth 5 | Set-Content (Join-Path $TestDrive 'a.json')
+        '{bad JSON' | Set-Content (Join-Path $TestDrive 'b.json')
+        $result=Export-IRHybridInvestigation $script:path -Limit 1
+        $result.Coverage[0].Rejected | Should -Be 1
+        $result.Coverage[0].Limited | Should -BeTrue
+        $result.Coverage[0].Status | Should -Be Partial
+        $result.Coverage[1].Status | Should -Be Unavailable
+        $result.UniqueEvents | Should -Be 0
+        $result.Csv | Should -BeNullOrEmpty
+        Test-Path -LiteralPath $result.Json | Should -BeTrue
+    }
+    It 'does not let an input plan request network access, path traversal or tenant changes' {
+        Mock Read-IRSecurityEvent { throw 'remote' }
+        Mock Connect-IRGraph { throw 'remote' }
+        $script:plan.sources=@(@{kind='SignIns';file='../elsewhere.json'})
+        $script:plan | ConvertTo-Json -Depth 8 | Set-Content $script:path
+        (Export-IRHybridInvestigation $script:path).Coverage[0].Status | Should -Be Unavailable
+        $script:plan.sources=@(@{kind='Security';file='server'})
+        $script:plan | ConvertTo-Json -Depth 8 | Set-Content $script:path
+        { Export-IRHybridInvestigation $script:path } | Should -Throw '*source*'
+        $script:plan.tenantId='other'
+        $script:plan | ConvertTo-Json -Depth 8 | Set-Content $script:path
+        { Export-IRHybridInvestigation $script:path } | Should -Throw '*mismatch*'
+        Should -Invoke Read-IRSecurityEvent -Times 0
+        Should -Invoke Connect-IRGraph -Times 0
+    }
+}

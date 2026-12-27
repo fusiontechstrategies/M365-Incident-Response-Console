@@ -4718,6 +4718,166 @@ function ConvertFrom-IREntraEvent {
     }
 }
 
+function Read-IRHybridSource {
+    param($Spec,[string]$Directory,[datetime]$Start,[datetime]$End,[int]$Limit)
+    if ($Spec.kind -eq 'Security') {
+        Read-IRSecurityEvent -ComputerName $Spec.computer -Start $Start -End $End -Limit $Limit
+        return
+    }
+    $leaf = [string]$Spec.file
+    if ($leaf -notmatch '^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,120}\.(json|xml|evtx)$' -or
+        $leaf -match '^(con|nul|aux|prn|com[0-9]|lpt[0-9])\.') { throw 'Use a local file name next to the plan.' }
+    $file = Get-Item -LiteralPath (Join-Path $Directory $leaf) -Force -ErrorAction Stop
+    if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Input must be a regular file.' }
+    if ($Spec.kind -eq 'WindowsEvtx') {
+        if ($file.Extension -ne '.evtx') { throw 'Expected EVTX file.' }
+        Read-IRSecurityEvent -Path $file.FullName -Start $Start -End $End -Limit $Limit
+        return
+    }
+    if ($file.Length -gt 16MB) { throw 'Split text inputs into files of at most 16 MiB.' }
+    $text = [IO.File]::ReadAllText($file.FullName)
+    if ($Spec.kind -eq 'WindowsXml') {
+        if ($file.Extension -ne '.xml') { throw 'Expected XML file.' }
+        Read-IRHybridXml $text | Select-Object -First ($Limit+1)
+        return
+    }
+    if ($file.Extension -ne '.json' -or [string]::IsNullOrWhiteSpace($text)) { throw 'Expected JSON file.' }
+    $data = ConvertFrom-Json -InputObject $text -DateKind String -Depth 20 -NoEnumerate -ErrorAction Stop
+    if ($null -eq $data) { throw 'Empty JSON document.' }
+    if ($data -isnot [array] -and $data.PSObject.Properties['value']) {
+        if ($data.PSObject.Properties['@odata.nextLink']) { $Spec.more=$true }
+        $data = $data.value
+        if ($data -isnot [array]) { throw 'Expected a Graph value array.' }
+    }
+    $data | Select-Object -First ($Limit+1)
+}
+
+function Export-IRHybridInvestigation {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$PlanPath,
+        [switch]$UseGraph,
+        [string]$ComputerName,
+        [ValidateRange(1,10000)][int]$Limit=5000
+    )
+    if ($script:IR.Mode -ne 'Audit' -or !$script:IR.CasePath) { throw 'Start an Audit case first.' }
+    if ($PlanPath -match '^(?:[\\/]{2}|[^\\/]+::)' -or [IO.Path]::GetExtension($PlanPath) -ne '.json') { throw 'Select a local plan JSON file.' }
+    $inputFile = Get-Item -LiteralPath $PlanPath -Force -ErrorAction Stop
+    if ($inputFile -isnot [IO.FileInfo] -or $inputFile.Length -gt 64KB -or
+        ($inputFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid plan file.' }
+    $plan = [IO.File]::ReadAllText($inputFile.FullName) | ConvertFrom-Json -DateKind String -NoEnumerate -Depth 8
+    if ($plan -is [array] -or $plan.tenantId -isnot [string] -or $plan.userPrincipalName -isnot [string] -or
+        $plan.tenantId -ne $script:IR.TenantId -or
+        $plan.userPrincipalName -ne $script:IR.TargetUpn) { throw 'Plan tenant or target mismatch.' }
+    $start = ConvertTo-IRHybridUtc $plan.startUtc
+    $end = ConvertTo-IRHybridUtc $plan.endUtc
+    if ($start -ge $end -or ($end-$start).TotalDays -gt 31) { throw 'Use a positive window up to 31 days.' }
+    $sources = @()
+    foreach ($spec in $plan.sources) {
+        if ($spec.kind -notin @('WindowsXml','WindowsEvtx','SignIns','NonInteractiveSignIns','DirectoryAudit') -or
+            $spec.kind -isnot [string] -or $spec.file -isnot [string]) { throw 'Unknown file source.' }
+        $sources += @{kind=$spec.kind;file=$spec.file;more=$false}
+    }
+    if ($ComputerName) { $sources += @{kind='Security';computer=$ComputerName;file=$ComputerName;more=$false} }
+    if (!$sources.Count -or $sources.Count -gt 12) { throw 'Specify one to twelve sources.' }
+    $identity = if ($UseGraph) { Resolve-IRHybridIdentity -UseGraph } else { Resolve-IRHybridIdentity -Snapshot $plan.identity }
+    $previous = $script:IR.Results['Hybrid']
+    if ($previous -and ($previous.Identity.UserId -ne $identity.UserId -or $previous.Identity.TenantId -ne $identity.TenantId)) {
+        throw 'Use a separate case for a different hybrid identity.'
+    }
+    $script:IR.CaseTenant = $identity.TenantId
+    $null = Add-IRActionLog -Action 'Begin hybrid audit' -Target $identity.UPN -Status Read -Details @{
+        Tenant=$identity.TenantId; ObjectId=$identity.UserId; IdentitySource=$identity.Source
+        StartUtc=$start.ToString('o'); EndExclusiveUtc=$end.ToString('o'); SecurityComputer=$ComputerName
+        PlanSHA256=(Get-FileHash -LiteralPath $inputFile.FullName -Algorithm SHA256).Hash
+    }
+    $events = [Collections.Generic.List[object]]::new()
+    $coverage = [Collections.Generic.List[object]]::new()
+    $seen = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach ($spec in $sources) {
+        $info = [pscustomobject]@{
+            Kind=$spec.kind; Input=$spec.file; Status='Unavailable'; Scanned=0; Matching=0; Duplicates=0
+            Rejected=0; Limited=$false; FirstMatchUtc=$null; LastMatchUtc=$null; Note=''
+        }
+        $coverage.Add($info)
+        try {
+            $records = @(Read-IRHybridSource $spec $inputFile.DirectoryName $start $end $Limit)
+            $info.Limited = $records.Count -gt $Limit -or $spec.more
+            foreach ($record in $records) {
+                if ($info.Scanned -ge $Limit) { break }
+                $info.Scanned++
+                try {
+                    $row = if ($spec.kind -in 'Security','WindowsXml','WindowsEvtx') {
+                        ConvertFrom-IRWindowsEvent $record $identity
+                    } else { ConvertFrom-IREntraEvent $record $identity $spec.kind }
+                    if (!$row) { continue }
+                    $when = ConvertTo-IRHybridUtc $row.Utc
+                    if ($when -lt $start -or $when -ge $end) { continue }
+                    $info.Matching++
+                    if (!$info.FirstMatchUtc -or $row.Utc -lt $info.FirstMatchUtc) { $info.FirstMatchUtc=$row.Utc }
+                    if (!$info.LastMatchUtc -or $row.Utc -gt $info.LastMatchUtc) { $info.LastMatchUtc=$row.Utc }
+                    $key = ConvertTo-Json -InputObject @($row.Source,$row.Computer,$row.RecordId,$row.Utc) -Compress
+                    if ($seen.ContainsKey($key)) {
+                        $info.Duplicates++
+                        $seen[$key].Inputs.Add($spec.file)
+                        continue
+                    }
+                    $row | Add-Member -NotePropertyName Inputs -NotePropertyValue ([Collections.Generic.List[string]]::new())
+                    $row.Inputs.Add($spec.file)
+                    $events.Add($row)
+                    $seen[$key] = $row
+                } catch {
+                    $info.Rejected++
+                    if (!$info.Note) { $info.Note = $_.Exception.Message }
+                }
+            }
+            $info.Status = if ($info.Limited -or $info.Rejected) { 'Partial' }
+                           elseif (!$info.Scanned) { 'Empty' }
+                           elseif (!$info.Matching) { 'No matches' }
+                           else { 'Observed' }
+        } catch { $info.Note = $_.Exception.Message }
+    }
+    $kinds = @($sources | ForEach-Object { if ($_.kind -like 'Windows*') { 'Security' } else { $_.kind } })
+    $absent = @('Security','SignIns','NonInteractiveSignIns','DirectoryAudit' | Where-Object { $_ -notin $kinds })
+    $timeline = @($events | Sort-Object Utc,Source,Computer,RecordId -Stable)
+    $report = [pscustomobject]@{
+        Schema='m365-ir-hybrid/v1'; CaseId=$script:IR.CaseId; Identity=$identity; CollectedUtc=[datetime]::UtcNow.ToString('o')
+        StartUtc=$start.ToString('o'); EndExclusiveUtc=$end.ToString('o'); MaxPerSource=$Limit
+        Missing=$absent; Coverage=$coverage.ToArray(); Events=$timeline
+    }
+    $folder = 'Hybrid/run-' + [guid]::NewGuid().ToString('N')
+    $json = Export-IRData -Data @($report) -BaseName 'HybridEvidence' -Subdirectory $folder -Format Json
+    $csv = $null
+    if ($timeline.Count) {
+        $flat = @($timeline | Select-Object -Property *,@{n='SourceFiles';e={$_.Inputs -join ' | '}} -ExcludeProperty Raw,Inputs)
+        $csv = Export-IRData -Data $flat -BaseName 'HybridTimeline' -Subdirectory $folder -Format Csv
+    }
+    $script:IR.Results['Hybrid'] = $report
+    [pscustomobject]@{ Json=$json; Csv=$csv; UniqueEvents=$timeline.Count; Missing=$absent; Coverage=$report.Coverage }
+}
+
+function ConvertTo-IRHybridHtml {
+    $report = $script:IR.Results['Hybrid']
+    if (!$report) { return }
+    '<h2>Hybrid identity timeline</h2>'
+    '<p>' + (ConvertTo-IRHtml "$($report.Identity.UPN) | $($report.Identity.Binding) | $($report.StartUtc) to $($report.EndExclusiveUtc) exclusive | $($report.Events.Count) unique events") + '</p>'
+    '<p>Missing sources: ' + (ConvertTo-IRHtml ($report.Missing -join ', ')) + '</p>'
+    '<p>Latest collection only. Check source coverage and the full Hybrid JSON. A shared address, caller or time does not prove common control. Name matches are provisional.</p>'
+    '<table><tr><th>Source</th><th>Input</th><th>Status</th><th>Scanned</th><th>Matched</th><th>Duplicates</th><th>Rejected</th><th>Limited</th></tr>'
+    foreach ($r in $report.Coverage) {
+        '<tr>'
+        foreach ($v in @($r.Kind,$r.Input,$r.Status,$r.Scanned,$r.Matching,$r.Duplicates,$r.Rejected,$r.Limited)) { '<td>'+(ConvertTo-IRHtml $v)+'</td>' }
+        '</tr>'
+    }
+    '</table><h3>First 100 events in UTC</h3><table><tr><th>Time</th><th>Source</th><th>Record</th><th>Event</th><th>Role</th><th>Match</th><th>Host</th><th>Caller</th><th>IP</th></tr>'
+    foreach ($r in ($report.Events | Select-Object -First 100)) {
+        '<tr>'
+        foreach ($v in @($r.Utc,$r.Source,$r.RecordId,$r.Activity,$r.Role,$r.Match,$r.Computer,$r.Caller,$r.IP)) { '<td>'+(ConvertTo-IRHtml $v)+'</td>' }
+        '</tr>'
+    }
+    '</table>'
+}
+
 function Get-IRUserSignInLog {
     [CmdletBinding()]
     param(
@@ -6001,6 +6161,7 @@ function New-IRCaseReport {
     $policyStatus = @(Get-IRProperty -InputObject $policySnapshot -Name 'Status' -Default @())
 
     $null = $builder.AppendLine((ConvertTo-IRCoverageHtml) -join [Environment]::NewLine)
+    $null = $builder.AppendLine((ConvertTo-IRHybridHtml) -join [Environment]::NewLine)
     $null = $builder.AppendLine('<h2>Investigator summary</h2>')
     $null = $builder.AppendLine('<table><thead><tr><th>Evidence area</th><th>Observed result</th><th>Investigator significance</th></tr></thead><tbody>')
     $summaryRows = @(
