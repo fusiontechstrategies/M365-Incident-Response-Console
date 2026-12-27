@@ -4542,6 +4542,98 @@ function Resolve-IRHybridIdentity {
     }
 }
 
+function ConvertTo-IRHybridUtc {
+    param([Parameter(Mandatory)][string]$Value)
+    $date = [datetimeoffset]::MinValue
+    if ($Value -notmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$' -or
+        ![datetimeoffset]::TryParse($Value,[cultureinfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$date)) {
+        throw 'Use ISO 8601 with an explicit time zone.'
+    }
+    $date.UtcDateTime
+}
+
+function Read-IRHybridXml {
+    param([Parameter(Mandatory)][string]$Text)
+    $settings = [Xml.XmlReaderSettings]::new()
+    $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+    $settings.XmlResolver = $null
+    $settings.MaxCharactersInDocument = 16777216
+    $reader = [Xml.XmlReader]::Create([IO.StringReader]::new($Text),$settings)
+    try {
+        $doc = [xml]::new()
+        $doc.XmlResolver = $null
+        $doc.Load($reader)
+        $nodes = $doc.SelectNodes('/*[local-name()="Event"] | /*[local-name()="Events"]/*[local-name()="Event"]')
+        if (!$nodes.Count -and $doc.DocumentElement.LocalName -ne 'Events') { throw 'Expected Windows Event XML.' }
+        foreach ($node in $nodes) { $node }
+    } finally { $reader.Dispose() }
+}
+
+function ConvertFrom-IRWindowsEvent {
+    param([Xml.XmlElement]$Event,[object]$Identity)
+    $sys = $Event.SelectSingleNode('./*[local-name()="System"]')
+    if (!$sys -or $sys.Channel -ne 'Security' -or $sys.Provider.Name -ne 'Microsoft-Windows-Security-Auditing') { return }
+    $kind = $sys.SelectSingleNode('./*[local-name()="EventID"]').InnerText
+    $labels = @{'4624'='Logon succeeded';'4625'='Logon failed';'4723'='Password change attempt'
+        '4724'='Password reset attempt';'4740'='Account locked';'4767'='Account unlocked'
+        '4771'='Kerberos pre-authentication failed';'4776'='Credential validation'}
+    if (!$labels.ContainsKey($kind)) { return }
+    $fields = @{}
+    foreach ($item in $Event.SelectNodes('./*[local-name()="EventData"]/*[local-name()="Data"]')) {
+        $fields[$item.GetAttribute('Name')] = $item.InnerText
+    }
+    $account = [string]$fields['TargetUserName']
+    $sid = [string]($fields['TargetSid'] ?? $fields['TargetUserSid'])
+    if ($sid -and $sid -notin @('-','S-1-0-0')) {
+        if (!$Identity.Sid -or $sid -ne $Identity.Sid) { return }
+        $match = if ($Identity.Binding -eq 'Synchronized') { 'SID' } else { 'Historical SID candidate' }
+    } elseif ($account -and ($account -eq $Identity.UPN -or ($Identity.Sam -and ($account -split '\\')[-1] -eq $Identity.Sam))) {
+        $match = 'Name candidate'
+    } else { return }
+    $computer = [string]$sys.Computer
+    $record = [string]$sys.EventRecordID
+    if (!$computer -or $record -notmatch '^[0-9]+$') { throw 'Missing Windows event provenance.' }
+    $stamp = (ConvertTo-IRHybridUtc $sys.TimeCreated.SystemTime).ToString('o')
+    $action = $labels[$kind]
+    if ($kind -eq '4776' -and $fields['Status']) {
+        $action = if ($fields['Status'] -match '^0x0+$') { 'Credential validation succeeded' }
+                  elseif ($fields['Status'] -match '^0x[0-9a-f]+$') { 'Credential validation failed' }
+                  else { 'Credential validation' }
+    }
+    $caller = $fields['WorkstationName'] ?? $fields['Workstation']
+    if ($kind -eq '4740') { $caller = $fields['CallerComputerName'] ?? $fields['TargetDomainName'] }
+    [pscustomobject]@{
+        Utc=$stamp; Source='Security'; RecordId=$record; Activity=$action; Match=$match; Account=$account
+        SubjectId=$sid; Role='Target'; Actor=$fields['SubjectUserName']; Computer=$computer
+        Caller=$caller; IP=$fields['IpAddress']; Type=$kind; Status=$fields['Status']; SubStatus=$fields['SubStatus']
+        LogonType=$fields['LogonType']; CorrelationId=$null; App=$null; UserAgent=$null
+        Raw=$Event.OuterXml
+    }
+}
+
+function Read-IRSecurityEvent {
+    [CmdletBinding(DefaultParameterSetName='Archive')]
+    param(
+        [Parameter(Mandatory,ParameterSetName='Computer')][ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$')][string]$ComputerName,
+        [Parameter(Mandatory,ParameterSetName='Archive')][string]$Path,
+        [Parameter(Mandatory)][datetime]$Start,[Parameter(Mandatory)][datetime]$End,
+        [ValidateRange(1,10000)][int]$Limit=5000
+    )
+    if ($Start -ge $End -or ($End-$Start).TotalDays -gt 31) { throw 'Invalid Security log window.' }
+    if (!$IsWindows) { throw 'EVTX and Security log collection require Windows. Use exported XML here.' }
+    $filter = @{Id=@(4624,4625,4723,4724,4740,4767,4771,4776); StartTime=$Start; EndTime=$End}
+    $options = @{FilterHashtable=$filter; MaxEvents=($Limit+1); ErrorAction='Stop'}
+    if ($ComputerName) { $filter.LogName='Security'; $options.ComputerName=$ComputerName }
+    else { $filter.Path=$Path }
+    try {
+        Get-WinEvent @options | ForEach-Object {
+            try { Read-IRHybridXml -Text $_.ToXml() } finally { $_.Dispose() }
+        }
+    } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound,*') { throw }
+    }
+}
+
 function Get-IRUserSignInLog {
     [CmdletBinding()]
     param(

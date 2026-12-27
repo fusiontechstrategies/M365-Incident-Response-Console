@@ -51,3 +51,41 @@ Describe 'Hybrid identity' {
         Should -Invoke Get-MgUser -Times 1 -Exactly
     }
 }
+
+Describe 'Windows event evidence' {
+    BeforeEach {
+        New-HybridFixture
+        $script:xml = '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><Provider Name="Microsoft-Windows-Security-Auditing"/><EventID>4625</EventID><Channel>Security</Channel><EventRecordID>33</EventRecordID><Computer>host1</Computer><TimeCreated SystemTime="2026-02-02T06:00:00-05:00"/></System><EventData><Data Name="TargetUserName">case</Data><Data Name="TargetUserSid">S-1-5-21-1-2-3-1001</Data><Data Name="SubStatus">0xc0000234</Data><Data Name="LogonType">3</Data><Data Name="WorkstationName">proxy</Data></EventData></Event>'
+    }
+
+    It 'extracts named fields, original XML and UTC, separating intermediary and host' {
+        $row = ConvertFrom-IRWindowsEvent (Read-IRHybridXml $script:xml) $script:identity
+        $row.Utc | Should -Match 'T11:00:00.*Z'
+        $row.Match | Should -Be SID
+        $row.SubStatus | Should -Be '0xc0000234'
+        $row.Caller | Should -Be proxy
+        $row.Computer | Should -Be host1
+        $row.Raw | Should -Match 'TargetUserSid'
+    }
+
+    It 'rejects conflicting identifiers and treats a name alone as provisional' {
+        ConvertFrom-IRWindowsEvent (Read-IRHybridXml ($script:xml.Replace('1001','1002'))) $script:identity | Should -BeNullOrEmpty
+        $r = ConvertFrom-IRWindowsEvent (Read-IRHybridXml ($script:xml.Replace($script:identity.Sid,'S-1-0-0'))) $script:identity
+        $r.Match | Should -Be 'Name candidate'
+    }
+
+    It 'does not equate a password reset attempt or NTLM validation with a successful logon' {
+        $eventXml = $script:xml.Replace('4625','4724')
+        (ConvertFrom-IRWindowsEvent (Read-IRHybridXml $eventXml) $script:identity).Activity | Should -Be 'Password reset attempt'
+        $eventXml = $script:xml.Replace('4625','4776').Replace('SubStatus','Status').Replace('0xc0000234','0x0')
+        (ConvertFrom-IRWindowsEvent (Read-IRHybridXml $eventXml) $script:identity).Activity | Should -Be 'Credential validation succeeded'
+    }
+
+    It 'rejects unsafe XML, ambiguous time and broad queries' {
+        { Read-IRHybridXml '<!DOCTYPE a><Events/>' } | Should -Throw
+        { ConvertTo-IRHybridUtc '2026-01-02T00:00:00' } | Should -Throw
+        { Read-IRSecurityEvent -ComputerName '*' -Start '2026-01-02' -End '2026-01-03' } | Should -Throw
+        { Read-IRSecurityEvent -ComputerName 'host' -Start '2026-01-01' -End '2026-03-01' } | Should -Throw '*window*'
+        if (!$IsWindows) { { Read-IRSecurityEvent -Path 'saved.evtx' -Start '2026-01-02' -End '2026-01-03' } | Should -Throw '*Windows*' }
+    }
+}
