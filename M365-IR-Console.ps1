@@ -4542,6 +4542,14 @@ function Resolve-IRHybridIdentity {
     }
 }
 
+function Assert-IRHybridIdentityAgreement {
+    param($Expected,$Actual)
+    if ($Expected.TenantId -ne $Actual.TenantId -or $Expected.UserId -ne $Actual.UserId -or
+        $Expected.Sid -ne $Actual.Sid) {
+        throw 'Hybrid identity mismatch. Reconcile the tenant, object ID and synchronized SID before collection. Use a separate case for a different account.'
+    }
+}
+
 function ConvertTo-IRHybridUtc {
     param([Parameter(Mandatory)][string]$Value)
     $date = [datetimeoffset]::MinValue
@@ -4636,11 +4644,18 @@ function Read-IRSecurityEvent {
 
 function Get-IRHybridMatch {
     param($Identity,$ObjectId,$Upn)
-    if ($ObjectId) {
+    if (![string]::IsNullOrWhiteSpace($ObjectId)) {
         if ([string]$ObjectId -eq $Identity.UserId) { return 'Object ID' }
         return
     }
     if ($Upn -and [string]$Upn -eq $Identity.UPN) { return 'UPN candidate' }
+}
+
+function Get-IRHybridRowError {
+    param([ValidateSet('Unresolved','SourceMismatches')][string]$Reason,[string]$Message)
+    $problem = [IO.InvalidDataException]::new($Message)
+    $problem.Data['HybridReason'] = $Reason
+    $problem
 }
 
 function ConvertFrom-IREntraEvent {
@@ -4667,16 +4682,21 @@ function ConvertFrom-IREntraEvent {
         $actor = Get-IRProperty $user userPrincipalName
         $actorId = Get-IRProperty $user id
         $actorMatch = Get-IRHybridMatch $Identity $actorId $actor
+        $hasIdentity = ![string]::IsNullOrWhiteSpace($actorId) -or ![string]::IsNullOrWhiteSpace($actor)
         $ip = Get-IRProperty $user ipAddress
         if (!$actor) { $actor = Get-IRProperty (Get-IRProperty $initiator app) displayName }
         foreach ($target in @(Get-IRProperty $Record targetResources)) {
             $targetId = Get-IRProperty $target id
             $name = Get-IRProperty $target userPrincipalName
+            if (![string]::IsNullOrWhiteSpace($targetId) -or ![string]::IsNullOrWhiteSpace($name)) { $hasIdentity = $true }
             $strength = Get-IRHybridMatch $Identity $targetId $name
             if ($strength) {
                 $match = $strength; $id = $targetId; $upn = $name
                 if ($match -eq 'Object ID') { break }
             }
+        }
+        if (!$hasIdentity) {
+            throw (Get-IRHybridRowError Unresolved 'Directory event has no actor or target ID or userPrincipalName.')
         }
         if ($match -and $actorMatch) { $role = 'Target and actor' }
         if (!$match -and $actorMatch) {
@@ -4698,6 +4718,13 @@ function ConvertFrom-IREntraEvent {
         $time = ConvertTo-IRHybridUtc (Get-IRProperty $Record createdDateTime)
         $id = Get-IRProperty $Record userId
         $upn = Get-IRProperty $Record userPrincipalName
+        if ([string]::IsNullOrWhiteSpace($id) -and [string]::IsNullOrWhiteSpace($upn)) {
+            throw (Get-IRHybridRowError Unresolved 'Sign-in is missing both userId and userPrincipalName.')
+        }
+        $interactive = Get-IRProperty $Record isInteractive
+        if ($null -ne $interactive -and ($interactive -isnot [bool] -or $interactive -ne ($Source -eq 'SignIns'))) {
+            throw (Get-IRHybridRowError SourceMismatches "Invalid or conflicting isInteractive value for $Source. Verify the export category.")
+        }
         $match = Get-IRHybridMatch $Identity $id $upn
         if (!$match) { return }
         $ip = Get-IRProperty $Record ipAddress
@@ -4752,6 +4779,33 @@ function Read-IRHybridSource {
     $data | Select-Object -First ($Limit+1)
 }
 
+function Test-IRHybridSameRecord {
+    param($Left,$Right)
+    # Windows records contain XML text. For Entra compare the entire parsed record,
+    # including the authentication and policy context omitted from the CSV.
+    if ($Left -is [string]) { return [string]::Equals($Left,$Right,[StringComparison]::Ordinal) }
+    $a = ConvertTo-Json -InputObject $Left -Depth 24 -Compress
+    $b = ConvertTo-Json -InputObject $Right -Depth 24 -Compress
+    if ([string]::Equals($a,$b,[StringComparison]::Ordinal)) { return $true }
+    # JSON member ordering is insignificant. Array ordering and value types matter.
+    [Text.Json.JsonElement]::DeepEquals([Text.Json.JsonElement]::Parse($a),[Text.Json.JsonElement]::Parse($b))
+}
+
+function ConvertTo-IRHybridConflict {
+    param($Versions)
+    # Retain only the shared key on the summary. Never choose an outcome by input order.
+    $summary = $Versions[0].PSObject.Copy()
+    foreach ($property in $summary.PSObject.Properties) {
+        if ($property.Name -notin 'Utc','Source','Computer','RecordId') { $property.Value = $null }
+    }
+    $summary.Activity = 'Conflicting evidence'
+    $summary.Status = 'Conflict'
+    $summary.Inputs = @($Versions | ForEach-Object { $_.Inputs } | Sort-Object -Unique -CaseSensitive)
+    $summary.VariantCount = $Versions.Count
+    $summary | Add-Member -NotePropertyName Variants -NotePropertyValue $Versions.ToArray()
+    $summary
+}
+
 function Export-IRHybridInvestigation {
     [CmdletBinding()]
     param(
@@ -4780,11 +4834,15 @@ function Export-IRHybridInvestigation {
     }
     if ($ComputerName) { $sources += @{kind='Security';computer=$ComputerName;file=$ComputerName;more=$false} }
     if (!$sources.Count -or $sources.Count -gt 12) { throw 'Specify one to twelve sources.' }
-    $identity = if ($UseGraph) { Resolve-IRHybridIdentity -UseGraph } else { Resolve-IRHybridIdentity -Snapshot $plan.identity }
+    # A UPN can be reassigned. Check the supplied snapshot even on the first Graph run.
+    $snapshot = if ($plan.PSObject.Properties['identity']) { Resolve-IRHybridIdentity -Snapshot $plan.identity }
+    if ($UseGraph) {
+        $identity = Resolve-IRHybridIdentity -UseGraph
+        if ($snapshot) { Assert-IRHybridIdentityAgreement $snapshot $identity }
+    } elseif ($snapshot) { $identity = $snapshot }
+    else { throw 'Supply a verified identity snapshot or explicitly select Graph lookup.' }
     $previous = $script:IR.Results['Hybrid']
-    if ($previous -and ($previous.Identity.UserId -ne $identity.UserId -or $previous.Identity.TenantId -ne $identity.TenantId)) {
-        throw 'Use a separate case for a different hybrid identity.'
-    }
+    if ($previous) { Assert-IRHybridIdentityAgreement $previous.Identity $identity }
     $script:IR.CaseTenant = $identity.TenantId
     $null = Add-IRActionLog -Action 'Begin hybrid audit' -Target $identity.UPN -Status Read -Details @{
         Tenant=$identity.TenantId; ObjectId=$identity.UserId; IdentitySource=$identity.Source
@@ -4797,7 +4855,9 @@ function Export-IRHybridInvestigation {
     foreach ($spec in $sources) {
         $info = [pscustomobject]@{
             Kind=$spec.kind; Input=$spec.file; Status='Unavailable'; Scanned=0; Matching=0; Duplicates=0
-            Rejected=0; Limited=$false; FirstMatchUtc=$null; LastMatchUtc=$null; Note=''
+            Rejected=0; Unresolved=0; SourceMismatches=0; Conflicts=0
+            RejectedRows=[Collections.Generic.List[object]]::new()
+            Limited=$false; FirstMatchUtc=$null; LastMatchUtc=$null; Note=''
         }
         $coverage.Add($info)
         try {
@@ -4817,17 +4877,34 @@ function Export-IRHybridInvestigation {
                     if (!$info.FirstMatchUtc -or $row.Utc -lt $info.FirstMatchUtc) { $info.FirstMatchUtc=$row.Utc }
                     if (!$info.LastMatchUtc -or $row.Utc -gt $info.LastMatchUtc) { $info.LastMatchUtc=$row.Utc }
                     $key = ConvertTo-Json -InputObject @($row.Source,$row.Computer,$row.RecordId,$row.Utc) -Compress
-                    if ($seen.ContainsKey($key)) {
+                    if (!$seen.ContainsKey($key)) {
+                        $seen[$key] = @{
+                            Versions=[Collections.Generic.List[object]]::new()
+                            Sources=[Collections.Generic.HashSet[int]]::new()
+                        }
+                    }
+                    $group = $seen[$key]
+                    $same = $null
+                    foreach ($version in $group.Versions) {
+                        if (Test-IRHybridSameRecord $version.Raw $row.Raw) { $same=$version; break }
+                    }
+                    $null = $group.Sources.Add($coverage.Count-1)
+                    if ($same) {
                         $info.Duplicates++
-                        $seen[$key].Inputs.Add($spec.file)
+                        if (!$same.Inputs.Contains($spec.file)) { $same.Inputs.Add($spec.file) }
                         continue
                     }
                     $row | Add-Member -NotePropertyName Inputs -NotePropertyValue ([Collections.Generic.List[string]]::new())
+                    $row | Add-Member -NotePropertyName VariantCount -NotePropertyValue 1
                     $row.Inputs.Add($spec.file)
-                    $events.Add($row)
-                    $seen[$key] = $row
+                    $group.Versions.Add($row)
                 } catch {
                     $info.Rejected++
+                    $reason = $_.Exception.Data['HybridReason']
+                    if ($reason -in 'Unresolved','SourceMismatches') { $info.$reason++ }
+                    $info.RejectedRows.Add([pscustomobject]@{
+                        InputRow=$info.Scanned; Reason=($reason ?? 'Invalid'); Detail=$_.Exception.Message
+                    })
                     if (!$info.Note) { $info.Note = $_.Exception.Message }
                 }
             }
@@ -4837,23 +4914,33 @@ function Export-IRHybridInvestigation {
                            else { 'Observed' }
         } catch { $info.Note = $_.Exception.Message }
     }
+    $conflicts = 0
+    foreach ($group in $seen.Values) {
+        if ($group.Versions.Count -eq 1) { $events.Add($group.Versions[0]); continue }
+        $conflicts++
+        foreach ($index in $group.Sources) {
+            $coverage[$index].Conflicts++
+            $coverage[$index].Status = 'Partial'
+        }
+        $events.Add((ConvertTo-IRHybridConflict $group.Versions))
+    }
     $kinds = @($sources | ForEach-Object { if ($_.kind -like 'Windows*') { 'Security' } else { $_.kind } })
     $absent = @('Security','SignIns','NonInteractiveSignIns','DirectoryAudit' | Where-Object { $_ -notin $kinds })
     $timeline = @($events | Sort-Object Utc,Source,Computer,RecordId -Stable)
     $report = [pscustomobject]@{
         Schema='m365-ir-hybrid/v1'; CaseId=$script:IR.CaseId; Identity=$identity; CollectedUtc=[datetime]::UtcNow.ToString('o')
         StartUtc=$start.ToString('o'); EndExclusiveUtc=$end.ToString('o'); MaxPerSource=$Limit
-        Missing=$absent; Coverage=$coverage.ToArray(); Events=$timeline
+        Missing=$absent; Coverage=$coverage.ToArray(); Events=$timeline; ConflictingEvents=$conflicts
     }
     $folder = 'Hybrid/run-' + [guid]::NewGuid().ToString('N')
     $json = Export-IRData -Data @($report) -BaseName 'HybridEvidence' -Subdirectory $folder -Format Json
     $csv = $null
     if ($timeline.Count) {
-        $flat = @($timeline | Select-Object -Property *,@{n='SourceFiles';e={$_.Inputs -join ' | '}} -ExcludeProperty Raw,Inputs)
+        $flat = @($timeline | Select-Object -Property *,@{n='SourceFiles';e={$_.Inputs -join ' | '}} -ExcludeProperty Raw,Inputs,Variants)
         $csv = Export-IRData -Data $flat -BaseName 'HybridTimeline' -Subdirectory $folder -Format Csv
     }
     $script:IR.Results['Hybrid'] = $report
-    [pscustomobject]@{ Json=$json; Csv=$csv; UniqueEvents=$timeline.Count; Missing=$absent; Coverage=$report.Coverage }
+    [pscustomobject]@{ Json=$json; Csv=$csv; UniqueEvents=$timeline.Count; ConflictingEvents=$conflicts; Missing=$absent; Coverage=$report.Coverage }
 }
 
 function ConvertTo-IRHybridHtml {
@@ -4863,13 +4950,17 @@ function ConvertTo-IRHybridHtml {
     '<p>' + (ConvertTo-IRHtml "$($report.Identity.UPN) | $($report.Identity.Binding) | $($report.StartUtc) to $($report.EndExclusiveUtc) exclusive | $($report.Events.Count) unique events") + '</p>'
     '<p>Missing sources: ' + (ConvertTo-IRHtml ($report.Missing -join ', ')) + '</p>'
     '<p>Latest collection only. Check source coverage and the full Hybrid JSON. A shared address, caller or time does not prove common control. Name matches are provisional.</p>'
-    '<table><tr><th>Source</th><th>Input</th><th>Status</th><th>Scanned</th><th>Matched</th><th>Duplicates</th><th>Rejected</th><th>Limited</th></tr>'
+    if ($report.ConflictingEvents) {
+        '<p class="Warning">Conflicting records: ' + $report.ConflictingEvents + '. Review Variants in the evidence JSON before attributing any outcome.</p>'
+    }
+    '<p>Unresolved identities and source mismatches are included in rejected rows. See RejectedRows in the evidence JSON.</p>'
+    '<div class="table-wrap"><table><tr><th>Source</th><th>Input</th><th>Status</th><th>Scanned</th><th>Matched</th><th>Duplicates</th><th>Conflicts</th><th>Rejected</th><th>Unresolved</th><th>Source mismatches</th><th>Limited</th></tr>'
     foreach ($r in $report.Coverage) {
         '<tr>'
-        foreach ($v in @($r.Kind,$r.Input,$r.Status,$r.Scanned,$r.Matching,$r.Duplicates,$r.Rejected,$r.Limited)) { '<td>'+(ConvertTo-IRHtml $v)+'</td>' }
+        foreach ($v in @($r.Kind,$r.Input,$r.Status,$r.Scanned,$r.Matching,$r.Duplicates,$r.Conflicts,$r.Rejected,$r.Unresolved,$r.SourceMismatches,$r.Limited)) { '<td>'+(ConvertTo-IRHtml $v)+'</td>' }
         '</tr>'
     }
-    '</table><h3>First 100 events in UTC</h3><table><tr><th>Time</th><th>Source</th><th>Record</th><th>Event</th><th>Role</th><th>Match</th><th>Host</th><th>Caller</th><th>IP</th></tr>'
+    '</table></div><h3>First 100 events in UTC</h3><table><tr><th>Time</th><th>Source</th><th>Record</th><th>Event</th><th>Role</th><th>Match</th><th>Host</th><th>Caller</th><th>IP</th></tr>'
     foreach ($r in ($report.Events | Select-Object -First 100)) {
         '<tr>'
         foreach ($v in @($r.Utc,$r.Source,$r.RecordId,$r.Activity,$r.Role,$r.Match,$r.Computer,$r.Caller,$r.IP)) { '<td>'+(ConvertTo-IRHtml $v)+'</td>' }
@@ -7289,10 +7380,10 @@ function Show-IRIdentityMenu {
                 Invoke-IRMenuAction -Name 'Hybrid identity investigation' -Operation {
                     if ($script:IR.Mode -ne 'Audit') { throw 'Start a separate Audit case.' }
                     $planPath = Read-IRText -Prompt 'Reviewed local JSON plan path (without quotes)'
-                    $online = Read-IRYesNo -Prompt 'Look up the selected identity in Graph instead of using the snapshot?'
+                    $online = Read-IRYesNo -Prompt 'Look up the selected identity in Graph and verify any supplied snapshot?'
                     $computer = Read-IRText -Prompt 'One authorized Windows computer for a Security log read (Enter for files only)' -AllowEmpty
                     $result = Export-IRHybridInvestigation -PlanPath $planPath -UseGraph:$online -ComputerName $computer
-                    $result.Coverage | Format-Table Kind,Input,Status,Scanned,Matching,Duplicates,Rejected,Limited,Note -Wrap | Out-Host
+                    $result.Coverage | Format-Table Kind,Input,Status,Scanned,Matching,Duplicates,Conflicts,Rejected,Unresolved,SourceMismatches,Limited,Note -Wrap | Out-Host
                     $result
                 }
             }

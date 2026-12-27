@@ -130,6 +130,7 @@ Describe 'Entra audit and sign-ins' {
         $row.Activity | Should -Be 'Sign-in succeeded'
         $row.Raw.conditionalAccessStatus | Should -Be 'notApplied'
         $row.Raw.authenticationDetails[0].succeeded | Should -BeTrue
+        $script:login.isInteractive=$true
         $script:login.userId='different'
         ConvertFrom-IREntraEvent $script:login $script:identity SignIns | Should -BeNullOrEmpty
         $script:login.userId=$null
@@ -157,6 +158,147 @@ Describe 'Hybrid timeline, gaps and sealing' {
         $script:record | ConvertTo-Json | Set-Content (Join-Path $TestDrive 'a.json')
         '[]' | Set-Content (Join-Path $TestDrive 'empty.json')
     }
+    It 'retains each conflicting version without letting input order select a sign-in outcome' {
+        $failed=$script:record.Clone()
+        $failed.status=@{errorCode=50126}
+        foreach ($first in @('success','failure')) {
+            $a,$b = if ($first -eq 'success') { $script:record,$failed } else { $failed,$script:record }
+            $a | ConvertTo-Json | Set-Content (Join-Path $TestDrive 'a.json')
+            ConvertTo-Json -InputObject @($b,$b) | Set-Content (Join-Path $TestDrive 'b.json')
+            $result=Export-IRHybridInvestigation $script:path
+            $result.UniqueEvents | Should -Be 1
+            $result.ConflictingEvents | Should -Be 1
+            $result.Coverage[0].Status | Should -Be Partial
+            $result.Coverage[1].Status | Should -Be Partial
+            $result.Coverage[0].Conflicts | Should -Be 1
+            $result.Coverage[1].Duplicates | Should -Be 1
+            $item=(Get-Content -LiteralPath $result.Json -Raw | ConvertFrom-Json -DateKind String).Events[0]
+            $item.Activity | Should -Be 'Conflicting evidence'
+            $item.Variants.Count | Should -Be 2
+            ($item.Variants | ForEach-Object { $_.Raw.status.errorCode } | Sort-Object) -join ',' | Should -Be '0,50126'
+            ($item.Variants | Where-Object { $_.Raw.status.errorCode -eq $a.status.errorCode }).Inputs | Should -Contain 'a.json'
+            $csv=@(Import-Csv -LiteralPath $result.Csv)
+            $csv[0].Activity | Should -Be 'Conflicting evidence'
+            $csv[0].Status | Should -Be 'Conflict'
+            $csv[0].VariantCount | Should -Be '2'
+            $html=ConvertTo-IRHybridHtml | Out-String
+            $html | Should -Match 'Conflicting evidence'
+            $html | Should -Not -Match 'Sign-in succeeded|Sign-in failed'
+        }
+    }
+
+    It 'compares nested evidence without treating reordered JSON properties as a conflict' {
+        $script:record.status=@{errorCode=0;additionalDetails='prior claim'}
+        $script:record | ConvertTo-Json | Set-Content (Join-Path $TestDrive 'a.json')
+        $copy=[ordered]@{status=[ordered]@{additionalDetails='prior claim';errorCode=0}
+            id='a1';appDisplayName='=example';createdDateTime=$script:record.createdDateTime
+            ipAddress='<unsafe>';userId=$script:user.id}
+        $copy | ConvertTo-Json | Set-Content (Join-Path $TestDrive 'b.json')
+        $same=Export-IRHybridInvestigation $script:path
+        $same.ConflictingEvents | Should -Be 0
+        $same.Coverage[1].Duplicates | Should -Be 1
+        $copy.status.additionalDetails='fresh prompt'
+        $copy | ConvertTo-Json | Set-Content (Join-Path $TestDrive 'b.json')
+        $different=Export-IRHybridInvestigation $script:path
+        $different.ConflictingEvents | Should -Be 1
+        $different.Coverage[1].Duplicates | Should -Be 0
+        $null=New-IREvidenceManifest
+        (Test-IREvidenceManifest).IsValid | Should -BeTrue
+    }
+
+    It 'rejects a reused UPN if either the Graph object ID or SID conflicts with the supplied snapshot' {
+        Mock Connect-IRGraph {}
+        Mock Get-MgContext { @{TenantId=$script:IR.TenantId} }
+        Mock Get-MgUser { $script:graphIdentity }
+        Mock Read-IRHybridSource { throw 'Must not read events' }
+        foreach ($key in 'id','onPremisesSecurityIdentifier') {
+            $script:graphIdentity=$script:user.Clone()
+            $script:graphIdentity[$key]=if ($key -eq 'id') { '55555555-5555-5555-5555-555555555555' } else { 'S-1-5-21-1-2-3-2002' }
+            { Export-IRHybridInvestigation $script:path -UseGraph } | Should -Throw '*reconcile*'
+            $script:IR.CaseTenant | Should -BeNullOrEmpty
+            $script:IR.Results.ContainsKey('Hybrid') | Should -BeFalse
+        }
+        Should -Invoke Read-IRHybridSource -Times 0
+    }
+
+    It 'accepts matching Graph and snapshot identities and rejects changed SID on subsequent collection' {
+        Mock Connect-IRGraph {}
+        Mock Get-MgContext { @{TenantId=$script:IR.TenantId} }
+        Mock Get-MgUser { $script:user }
+        $first=Export-IRHybridInvestigation $script:path -UseGraph
+        $first.UniqueEvents | Should -Be 1
+        $script:IR.Results.Hybrid.Identity.Source | Should -Be Graph
+        $script:plan.Remove('identity')
+        $script:plan | ConvertTo-Json -Depth 8 | Set-Content $script:path
+        (Export-IRHybridInvestigation $script:path -UseGraph).UniqueEvents | Should -Be 1
+        $script:user.onPremisesSecurityIdentifier=$null
+        { Export-IRHybridInvestigation $script:path -UseGraph } | Should -Throw '*reconcile*'
+        $script:IR.Results.Hybrid.Identity.Sid | Should -Be 'S-1-5-21-1-2-3-1001'
+    }
+
+    It 'flags unresolvable sign-ins as partial and keeps unrelated valid identities separate' {
+        $unknown=$script:record.Clone()
+        $unknown.Remove('userId')
+        $unknown.userPrincipalName='  '
+        $other=$script:record.Clone()
+        $other.userId='33333333-3333-3333-3333-333333333333'
+        $unknown | ConvertTo-Json | Set-Content (Join-Path $TestDrive 'a.json')
+        $other | ConvertTo-Json | Set-Content (Join-Path $TestDrive 'b.json')
+        $result=Export-IRHybridInvestigation $script:path
+        $result.UniqueEvents | Should -Be 0
+        $result.Coverage[0].Status | Should -Be Partial
+        $result.Coverage[0].Unresolved | Should -Be 1
+        $result.Coverage[0].Rejected | Should -Be 1
+        $result.Coverage[0].RejectedRows[0].InputRow | Should -Be 1
+        $result.Coverage[0].Note | Should -Match 'userId.*userPrincipalName'
+        $result.Coverage[1].Status | Should -Be 'No matches'
+        $result.Coverage[1].Unresolved | Should -Be 0
+        $result.Csv | Should -BeNullOrEmpty
+    }
+
+    It 'flags directory rows without identifiable actors or targets but keeps a valid actor-only event' {
+        $audit=@{id='bad';activityDateTime=$script:record.createdDateTime;activityDisplayName='Reset password'
+            result='success';targetResources=@(@{displayName='Unknown'})}
+        $known=$audit.Clone(); $known.id='actor'; $known.initiatedBy=@{user=@{id=$script:user.id}}
+        ConvertTo-Json -InputObject @($audit,$known) -Depth 6 | Set-Content (Join-Path $TestDrive 'empty.json')
+        $result=Export-IRHybridInvestigation $script:path
+        $result.Coverage[2].Unresolved | Should -Be 1
+        $result.Coverage[2].Matching | Should -Be 1
+        $result.Coverage[2].Status | Should -Be Partial
+        $script:IR.Results.Hybrid.Events.Role | Should -Contain 'Actor only'
+    }
+
+    It 'quarantines both directions of an interaction mismatch without dropping correctly classified rows' {
+        $script:plan.sources[1].kind='NonInteractiveSignIns'
+        $script:plan | ConvertTo-Json -Depth 8 | Set-Content $script:path
+        $interactive=$script:record.Clone(); $interactive.isInteractive=$true
+        $background=$script:record.Clone(); $background.isInteractive=$false; $background.id='background'
+        foreach ($leaf in 'a.json','b.json') {
+            ConvertTo-Json -InputObject @($interactive,$background) | Set-Content (Join-Path $TestDrive $leaf)
+        }
+        $result=Export-IRHybridInvestigation $script:path
+        $result.UniqueEvents | Should -Be 2
+        foreach($i in 0,1) {
+            $result.Coverage[$i].Status | Should -Be Partial
+            $result.Coverage[$i].SourceMismatches | Should -Be 1
+            $result.Coverage[$i].Note | Should -Match 'isInteractive'
+        }
+        $items=(Get-Content -LiteralPath $result.Json -Raw | ConvertFrom-Json).Events
+        ($items | Where-Object Source -eq 'SignIns').IsInteractive | Should -BeTrue
+        ($items | Where-Object Source -eq 'NonInteractiveSignIns').IsInteractive | Should -BeFalse
+    }
+
+    It 'keeps missing flags unknown and rejects strings without coercing false to true' {
+        $bad=$script:record.Clone(); $bad.id='bad'; $bad.isInteractive='false'
+        $bad | ConvertTo-Json | Set-Content (Join-Path $TestDrive 'b.json')
+        $result=Export-IRHybridInvestigation $script:path
+        $result.UniqueEvents | Should -Be 1
+        $script:IR.Results.Hybrid.Events[0].IsInteractive | Should -BeNullOrEmpty
+        $result.Coverage[0].SourceMismatches | Should -Be 0
+        $result.Coverage[1].SourceMismatches | Should -Be 1
+        $result.Coverage[1].RejectedRows[0].Reason | Should -Be 'SourceMismatches'
+    }
+
     It 'deduplicates overlaps, retains separate IDs and reports excluded, absent and empty sources' {
         $copy=$script:record.Clone(); $copy.id='a2'
         $late=$script:record.Clone(); $late.id='late'; $late.createdDateTime=$script:plan.endUtc
