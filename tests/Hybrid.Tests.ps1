@@ -358,6 +358,9 @@ Describe 'Hybrid timeline, gaps and sealing' {
         $rows.RecordId | Should -Not -Contain '41'
         $rows[-1].RecordId | Should -Be '42'
         $rows[0].Caller | Should -Be 'SHARED-GATEWAY'
+        $html = (ConvertTo-IRHybridHtml) -join [Environment]::NewLine
+        $html | Should -Match 'AD/Entra preview'
+        $html | Should -Match 'Live Entra validation is pending'
         Should -Invoke Read-IRSecurityEvent -Times 0
         Should -Invoke Connect-IRGraph -Times 0
     }

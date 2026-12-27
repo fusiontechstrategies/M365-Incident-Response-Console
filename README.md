@@ -11,29 +11,33 @@
 [![PowerShell 7.6+](https://img.shields.io/badge/PowerShell-7.6%2B-5391FE?logo=powershell&logoColor=white)](https://github.com/PowerShell/PowerShell)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**Start here:** [Download the v6.2.0 offline evaluation archive](https://github.com/fusiontechstrategies/M365-Incident-Response-Console/archive/refs/tags/v6.2.0.zip) · [Run the five-minute offline demo](#five-minute-evaluation-without-a-tenant) · [Download the tested production script](https://github.com/fusiontechstrategies/M365-Incident-Response-Console/releases/download/v6.2.0/M365-IR-Console.ps1) · [Preview a sanitized case report](examples/sanitized-case-report.md) · [Use the current investigation handoff](https://github.com/fusiontechstrategies/M365-Incident-Response-Console/blob/main/examples/compromised-mailbox-handoff.md) · [Follow the safe lab guide](docs/lab-evaluation.md)
+**[Download the signed v6.3.0 script](https://github.com/fusiontechstrategies/M365-Incident-Response-Console/releases/download/v6.3.0/M365-IR-Console.ps1)** · [Verify the download](#quick-start) · [Release notes](https://github.com/fusiontechstrategies/M365-Incident-Response-Console/releases/tag/v6.3.0) · [Offline evaluation archive](https://github.com/fusiontechstrategies/M365-Incident-Response-Console/archive/refs/tags/v6.3.0.zip)
 
-Version 6.2.0 is the current tested release. Its automated suite runs offline and never authenticates to a tenant. Live operation remains a separate authorization decision: validate the exact licensed services and workflows you intend to use in an approved test tenant before production use.
+> **AD/Entra preview pending live Entra validation.** The new **6 → 12** workflow is for isolated evaluation in Audit mode. Windows Server AD DS was tested in a disconnected lab. The Entra tests used simulated responses. This preview designation applies to the new timeline workflow.
 
-M365 Incident Response Console is a one-file PowerShell application for Microsoft 365 investigation, guarded containment, forensic collection, remediation, and evidence integrity. It brings Microsoft Graph, Exchange Online, Purview, Teams, SharePoint, and local case handling into one interactive workflow.
+M365 Incident Response Console is a single PowerShell script for Microsoft 365 investigation, evidence collection and guarded containment. It starts in **Audit mode**, which blocks tenant changes. **Live mode** requires an explicit selection. Tenant changes require typed confirmation and a durable case log.
 
-The application starts in **Audit mode**. Audit mode blocks every tenant mutation and replaces reviewed Microsoft Graph write scopes with read-only scopes. **Live mode** must be selected explicitly, and every tenant-changing operation passes through a common gateway with `ShouldProcess`, an exact typed confirmation, and durable case logging.
+[Five-minute offline demo](#five-minute-evaluation-without-a-tenant) · [Sample report](examples/sanitized-case-report.md) · [Investigation handoff](examples/compromised-mailbox-handoff.md) · [Lab guide](docs/lab-evaluation.md)
 
-### Hybrid identity investigation in the development source
+## What's new in v6.3
 
-The [offline hybrid walkthrough](docs/hybrid.md) correlates a Windows lockout, a reset and subsequent access in one UTC timeline. **6 → 12** is available in the development source only. The signed v6.2.0 download does not include this preview. Use the supplied synthetic case to see why a matching username behind a shared gateway can be misleading.
+### AD/Entra timeline (preview)
 
-When an investigator selects Graph lookup, the console checks any supplied snapshot against the live object ID and synchronized SID. A disagreement stops collection. Conflicting versions of an event stay together for review. Check **Partial** sources for unresolvable identities and records in the wrong sign-in export before drawing conclusions.
+Choose **6 → 12** to compare Windows Security records with Entra sign-in and directory audit exports for one account. The UTC timeline distinguishes a password reset step from a completed reset and shows whether the investigated user initiated the action or was its target.
 
-## Upgrading to v6.2
+1. **Start offline.** Follow the [synthetic walkthrough](docs/hybrid.md). Decline Graph lookup and leave the computer name blank. Expect five events. A sixth record shares the username but has a different SID.
+2. **Check identity and coverage.** Graph lookup is optional and reads identity only. Supply the Entra events as JSON. If verified identifiers disagree, collection stops. Review partial sources and conflicting versions before drawing conclusions.
+3. **Verify the case.** Generate the HTML report with **10 → 3**, create the SHA-256 manifest with **10 → 5**, and verify it with **10 → 6**.
 
-Choose **6 → 11** in Audit mode to export identity evidence. The sign-in CSV appends six columns for matching events across data sources. If your importer requires an exact column count, update it before processing new exports. A blank user agent or interaction flag means the value was unavailable. See the [operator guide](docs/operator-safety.md) for field names and coverage limits.
+The isolated Windows Server 2022 test matched two events across the live Security log, EVTX and XML. The collector ran on the domain controller. Live Graph authentication, synchronized identities in Entra, and collection from a separate Windows host remain unverified.
 
-This upgrade keeps the same Graph permissions, module requirements and Live safeguards. Verify the tenant and operator in online preflight. In the message and audit menu, choose option 6 to inspect coverage and retry an eligible window. Keep the original and retry exports together.
+### Upgrading from v6.2
+
+PowerShell 7.6 or later is required. The runtime module baselines and Live safeguards are unchanged. The existing **6 → 11** identity export remains available with the [v6.2 sign-in CSV fields](docs/operator-safety.md#comparing-sign-in-evidence).
 
 ## Five-minute evaluation without a tenant
 
-Download and extract the [v6.2.0 evaluation archive for the release tag](https://github.com/fusiontechstrategies/M365-Incident-Response-Console/archive/refs/tags/v6.2.0.zip), or clone the repository and check out tag `v6.2.0`. From the extracted directory, run the deterministic walkthrough:
+Download and extract the [v6.3.0 evaluation archive for the release tag](https://github.com/fusiontechstrategies/M365-Incident-Response-Console/archive/refs/tags/v6.3.0.zip), or clone the repository and check out tag `v6.3.0`. From the extracted directory, run the deterministic walkthrough:
 
 ```powershell
 pwsh -NoProfile -File .\scripts\Show-SanitizedFixture.ps1
@@ -41,7 +45,7 @@ pwsh -NoProfile -File .\scripts\Show-SanitizedFixture.ps1
 
 The walkthrough reads only the committed synthetic JSON fixture. It does not load cloud modules, authenticate, connect to Microsoft 365, or make a tenant change. It shows the collection coverage states and investigator decision queue that responders must resolve instead of turning missing evidence into a clean result.
 
-The evaluation archive contains the walkthrough script, its synthetic fixture, the sanitized case report, and the production console from the same verified release commit. The separate release asset is intentionally the one-file production console and does not contain the walkthrough fixture.
+The evaluation archive contains the walkthrough script, its synthetic fixture, the sanitized case report, and the unsigned console source from the release commit. The separate release asset is intentionally the one-file production console and does not contain the walkthrough fixture.
 
 Then run the built-in safety checks and local prerequisite report:
 
@@ -115,7 +119,7 @@ Automated validation never authenticates to a tenant. Live-service behavior rema
 
 ### Current module baselines
 
-These minimum versions apply to the v6.2.0 script. The dependency smoke workflow compares them with the PowerShell Gallery when run.
+These minimum versions apply to the v6.3.0 script. The dependency smoke workflow compares them with the PowerShell Gallery when run.
 
 | Module family | Minimum version | Use |
 | --- | ---: | --- |
@@ -128,11 +132,11 @@ Use `-InstallMissingModules` only after reviewing your organization's module-man
 
 ## Quick start
 
-Open PowerShell 7.6 or later, then copy and paste this block. It downloads the versioned v6.2.0 release asset and refuses to continue if its SHA-256 digest differs from the digest published for that asset.
+Open PowerShell 7.6 or later, then copy and paste this block. It downloads the versioned v6.3.0 release asset and refuses to continue if its SHA-256 digest differs from the digest published for that asset.
 
 ```powershell
-$releaseUri = 'https://github.com/fusiontechstrategies/M365-Incident-Response-Console/releases/download/v6.2.0/M365-IR-Console.ps1'
-$expectedSha256 = '07AB3C89888452CED9F968D828134BCEB1F232CFED8709E6DCFC79E75450C62A'
+$releaseUri = 'https://github.com/fusiontechstrategies/M365-Incident-Response-Console/releases/download/v6.3.0/M365-IR-Console.ps1'
+$expectedSha256 = 'AC1834944A1D371034026ACDD548350DCA588F705A8FC5B63E3694E734412BB2'
 $destination = Join-Path -Path (Get-Location) -ChildPath 'M365-IR-Console.ps1'
 $download = "$destination.download"
 
@@ -205,7 +209,7 @@ Run the non-authenticated prerequisite report:
 pwsh -File .\M365-IR-Console.ps1 -PreflightOnly
 ```
 
-No PowerShell Gallery package has been published. The v6.2.0 GitHub package contains the signed release script. Gallery publication remains a separate action. See the [Gallery release-readiness record](docs/powershell-gallery.md) for the verified package path and remaining signing, account, tenant, and publication gates.
+No PowerShell Gallery package has been published. The v6.3.0 GitHub package contains the signed release script. Gallery publication remains a separate action. See the [Gallery release-readiness record](docs/powershell-gallery.md) for the verified package path and remaining signing, account, tenant, and publication gates.
 
 ## Case output
 
@@ -273,10 +277,10 @@ Audit mode replaces each reviewed write scope with a read-only alternative. An u
 
 ## Current source validation
 
-The current source tree is validated with:
+The release checks cover the following items.
 
 - 22 deterministic built-in offline self-tests
-- 128 Pester regression tests discovered in the development tree, with platform-specific skips, pinned to Pester 6.3.0 in CI
+- 128 regression tests with Pester 6.3.0 in CI, including one Unix-only test
 - PowerShell parser validation
 - PSScriptAnalyzer 1.25.0 with zero warning or error findings across every production PowerShell script
 - Mutation-gateway and exact-confirmation AST checks
