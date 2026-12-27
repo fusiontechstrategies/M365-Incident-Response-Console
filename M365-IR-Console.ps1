@@ -4494,6 +4494,54 @@ function Remove-IRAppRoleAssignment {
     }
 }
 
+# Read-only hybrid investigation. File contents never select a remote host or enable Graph.
+function Resolve-IRHybridIdentity {
+    [CmdletBinding(DefaultParameterSetName='Snapshot')]
+    param(
+        [Parameter(Mandatory,ParameterSetName='Snapshot')][object]$Snapshot,
+        [Parameter(Mandatory,ParameterSetName='Online')][switch]$UseGraph
+    )
+    if ($script:IR.Mode -ne 'Audit') { throw 'Hybrid collection requires Audit mode.' }
+    $tenant = [guid]::Empty
+    $upn = $script:IR.TargetUpn
+    if (-not [guid]::TryParse($script:IR.TenantId, [ref]$tenant) -or $tenant -eq [guid]::Empty -or
+        -not (Test-IRUpn $upn)) { throw 'Select a tenant GUID and target UPN first.' }
+    if ($script:IR.CaseTenant -and $script:IR.CaseTenant -ne "$tenant") { throw 'Case tenant mismatch.' }
+    if ($UseGraph) {
+        $null = Connect-IRGraph -Scopes @('User.Read.All') -Modules @('Microsoft.Graph.Users')
+        if ((Get-MgContext).TenantId -ne "$tenant") { throw 'Connected tenant mismatch.' }
+        $found = @(Invoke-IRRetry -Operation {
+            Get-MgUser -UserId $upn -Property Id,UserPrincipalName,OnPremisesSecurityIdentifier,OnPremisesSamAccountName,OnPremisesSyncEnabled -ErrorAction Stop
+        })
+        if ($found.Count -ne 1 -or (Get-MgContext).TenantId -ne "$tenant") { throw 'Cannot verify a unique user in the requested tenant.' }
+        $Snapshot = $found[0]
+    }
+    elseif ($Snapshot -is [array] -or [string](Get-IRProperty $Snapshot TenantId) -ne "$tenant") {
+        throw 'Supply one snapshot with the selected tenant ID.'
+    }
+    $id = [guid]::Empty
+    if ([string](Get-IRProperty $Snapshot UserPrincipalName) -ne $upn -or
+        -not [guid]::TryParse([string](Get-IRProperty $Snapshot Id), [ref]$id) -or $id -eq [guid]::Empty) {
+        throw 'Snapshot UPN or object ID is missing or inconsistent.'
+    }
+    $sid = [string](Get-IRProperty $Snapshot OnPremisesSecurityIdentifier)
+    if ($sid -and ($sid -notmatch '^S-1-5-21-(?:[0-9]{1,10}-){3}[0-9]{1,10}$' -or
+        @($sid.Split('-')[4..7] | Where-Object { [long]$_ -gt [uint32]::MaxValue }).Count)) {
+        throw 'Invalid synchronized account SID.'
+    }
+    $sync = Get-IRProperty $Snapshot OnPremisesSyncEnabled
+    if ($null -ne $sync -and $sync -isnot [bool]) { throw 'Sync status must be a boolean or null.' }
+    $binding = if (!$sid) { 'No synchronized SID' }
+        elseif ($sync -eq $true) { 'Synchronized' }
+        else { 'Historical or unverified SID' }
+    [pscustomobject]@{
+        TenantId = "$tenant"; UserId = "$id"; UPN = $upn; Sid = $sid
+        Sam = [string](Get-IRProperty $Snapshot OnPremisesSamAccountName)
+        SyncEnabled = $sync; Binding = $binding
+        Source = if ($UseGraph) { 'Graph' } else { 'Snapshot' }
+    }
+}
+
 function Get-IRUserSignInLog {
     [CmdletBinding()]
     param(
