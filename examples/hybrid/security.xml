@@ -1,0 +1,43 @@
+<Events>
+  <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+    <System>
+      <Provider Name="Microsoft-Windows-Security-Auditing"/>
+      <EventID>4740</EventID><EventRecordID>31</EventRecordID>
+      <Channel>Security</Channel><Computer>dc.example.org</Computer>
+      <TimeCreated SystemTime="2026-02-01T10:05:00Z"/>
+    </System>
+    <EventData>
+      <Data Name="TargetUserName">case</Data>
+      <Data Name="TargetSid">S-1-5-21-1-2-3-1001</Data>
+      <Data Name="TargetDomainName">SHARED-GATEWAY</Data>
+    </EventData>
+  </Event>
+  <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+    <System>
+      <Provider Name="Microsoft-Windows-Security-Auditing"/>
+      <EventID>4624</EventID><EventRecordID>41</EventRecordID>
+      <Channel>Security</Channel><Computer>files.example.org</Computer>
+      <TimeCreated SystemTime="2026-02-01T10:06:00Z"/>
+    </System>
+    <EventData>
+      <Data Name="TargetUserName">case</Data>
+      <Data Name="TargetUserSid">S-1-5-21-7-8-9-1010</Data>
+      <Data Name="WorkstationName">SHARED-GATEWAY</Data>
+    </EventData>
+  </Event>
+  <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+    <System>
+      <Provider Name="Microsoft-Windows-Security-Auditing"/>
+      <EventID>4624</EventID><EventRecordID>42</EventRecordID>
+      <Channel>Security</Channel><Computer>files.example.org</Computer>
+      <TimeCreated SystemTime="2026-02-01T10:40:00Z"/>
+    </System>
+    <EventData>
+      <Data Name="TargetUserName">case</Data>
+      <Data Name="TargetUserSid">S-1-5-21-1-2-3-1001</Data>
+      <Data Name="LogonType">3</Data>
+      <Data Name="WorkstationName">SHARED-GATEWAY</Data>
+      <Data Name="IpAddress">192.0.2.16</Data>
+    </EventData>
+  </Event>
+</Events>

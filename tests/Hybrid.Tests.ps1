@@ -205,4 +205,18 @@ Describe 'Hybrid timeline, gaps and sealing' {
         Should -Invoke Read-IRSecurityEvent -Times 0
         Should -Invoke Connect-IRGraph -Times 0
     }
+    It 'runs the documented offline example and excludes the unrelated account behind a shared gateway' {
+        Mock Read-IRSecurityEvent { throw 'No computer access expected' }
+        Mock Connect-IRGraph { throw 'No cloud access expected' }
+        $result = Export-IRHybridInvestigation -PlanPath (Join-Path $PSScriptRoot '../examples/hybrid/plan.json')
+        $result.UniqueEvents | Should -Be 5
+        $result.Missing | Should -Contain 'NonInteractiveSignIns'
+        $rows = @(Import-Csv -LiteralPath $result.Csv)
+        ($rows.Activity -join '/') | Should -Be 'Account locked/Reset step/Reset completed/Sign-in succeeded/Logon succeeded'
+        $rows.RecordId | Should -Not -Contain '41'
+        $rows[-1].RecordId | Should -Be '42'
+        $rows[0].Caller | Should -Be 'SHARED-GATEWAY'
+        Should -Invoke Read-IRSecurityEvent -Times 0
+        Should -Invoke Connect-IRGraph -Times 0
+    }
 }

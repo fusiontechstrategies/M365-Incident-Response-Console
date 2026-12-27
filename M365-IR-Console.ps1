@@ -4570,8 +4570,8 @@ function Read-IRHybridXml {
 }
 
 function ConvertFrom-IRWindowsEvent {
-    param([Xml.XmlElement]$Event,[object]$Identity)
-    $sys = $Event.SelectSingleNode('./*[local-name()="System"]')
+    param([Xml.XmlElement]$RecordXml,[object]$Identity)
+    $sys = $RecordXml.SelectSingleNode('./*[local-name()="System"]')
     if (!$sys -or $sys.Channel -ne 'Security' -or $sys.Provider.Name -ne 'Microsoft-Windows-Security-Auditing') { return }
     $kind = $sys.SelectSingleNode('./*[local-name()="EventID"]').InnerText
     $labels = @{'4624'='Logon succeeded';'4625'='Logon failed';'4723'='Password change attempt'
@@ -4579,7 +4579,7 @@ function ConvertFrom-IRWindowsEvent {
         '4771'='Kerberos pre-authentication failed';'4776'='Credential validation'}
     if (!$labels.ContainsKey($kind)) { return }
     $fields = @{}
-    foreach ($item in $Event.SelectNodes('./*[local-name()="EventData"]/*[local-name()="Data"]')) {
+    foreach ($item in $RecordXml.SelectNodes('./*[local-name()="EventData"]/*[local-name()="Data"]')) {
         $fields[$item.GetAttribute('Name')] = $item.InnerText
     }
     $account = [string]$fields['TargetUserName']
@@ -4607,7 +4607,7 @@ function ConvertFrom-IRWindowsEvent {
         SubjectId=$sid; Role='Target'; Actor=$fields['SubjectUserName']; Computer=$computer
         Caller=$caller; IP=$fields['IpAddress']; Type=$kind; Status=$fields['Status']; SubStatus=$fields['SubStatus']
         LogonType=$fields['LogonType']; IsInteractive=$null; CorrelationId=$null; App=$null; UserAgent=$null
-        Raw=$Event.OuterXml
+        Raw=$RecordXml.OuterXml
     }
 }
 
@@ -7241,6 +7241,7 @@ function Show-IRIdentityMenu {
         Write-IRConsole -Message '  9. Remove selected Exchange device partnership'
         Write-IRConsole -Message ' 10. Delete selected Intune managed-device record'
         Write-IRConsole -Message ' 11. Export complete identity investigation'
+        Write-IRConsole -Message ' 12. Correlate Windows and Entra evidence (Audit only)'
         Write-IRConsole -Message '  0. Back'
         switch (Read-Host 'Select') {
             '1' { Invoke-IRMenuAction -Name 'OAuth grants' -Operation { Get-IROAuthGrant } }
@@ -7284,6 +7285,17 @@ function Show-IRIdentityMenu {
                 }
             }
             '11' { Invoke-IRMenuAction -Name 'Export identity investigation' -Operation { Export-IRIdentityInvestigation -DaysBack ([math]::Min(180, $script:IR.Days)) } }
+            '12' {
+                Invoke-IRMenuAction -Name 'Hybrid identity investigation' -Operation {
+                    if ($script:IR.Mode -ne 'Audit') { throw 'Start a separate Audit case.' }
+                    $planPath = Read-IRText -Prompt 'Reviewed local JSON plan path (without quotes)'
+                    $online = Read-IRYesNo -Prompt 'Look up the selected identity in Graph instead of using the snapshot?'
+                    $computer = Read-IRText -Prompt 'One authorized Windows computer for a Security log read (Enter for files only)' -AllowEmpty
+                    $result = Export-IRHybridInvestigation -PlanPath $planPath -UseGraph:$online -ComputerName $computer
+                    $result.Coverage | Format-Table Kind,Input,Status,Scanned,Matching,Duplicates,Rejected,Limited,Note -Wrap | Out-Host
+                    $result
+                }
+            }
             '0' { return }
             default { Write-IRWarn 'Unknown selection.' }
         }
