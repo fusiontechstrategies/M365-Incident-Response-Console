@@ -1,6 +1,10 @@
-# Hybrid identity investigation
+# Hybrid identity investigation | AD/Entra preview
 
-**Development preview.** This Audit-only workflow builds a UTC timeline for one target. The signed v6.2.0 release predates this menu. Use a reviewed development checkout for the lab. It needs PowerShell 7.6 or later. The offline example needs neither cloud modules nor a Windows domain.
+> **Preview pending live Entra validation.** Version 6.3.0 includes this Audit-only workflow in **6 → 12**. Use an isolated lab. The example runs in PowerShell 7.6 or later without cloud modules or a Windows domain.
+
+The isolated Windows Server 2022 test matched the same reset attempt and network logon across the domain controller's live Security log, EVTX and XML. The collector ran on that controller. A separate SYSVOL read failed, so the logon alone does not establish file access. Collection from a second computer remains untested.
+
+The offline Entra tests used simulated responses and event exports. Live Graph authentication, tenant permissions, real synchronized SID mapping and live Entra audit coverage still require a separate test tenant. Graph lookup in this workflow reads the identity only. Supply sign-in and directory audit records as separate JSON exports.
 
 ## Run the synthetic case
 

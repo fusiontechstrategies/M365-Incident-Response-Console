@@ -2,6 +2,13 @@
 
 All notable project changes are documented here.
 
+## 6.3.0 | 2026-12-27
+
+- **AD/Entra preview pending live Entra validation.** Audit menu **6 → 12** brings Windows Security events, interactive and non-interactive sign-ins, and directory audit exports into a UTC timeline for one account.
+- Stop collection when verified identifiers disagree. Keep conflicting versions of records for review and flag incomplete or misclassified sources.
+- Distinguish a password reset step from a completed reset and separate the initiator from the target. Export the timeline as CSV, retain source details in JSON, and verify the case manifest.
+- Include a [synthetic walkthrough](docs/hybrid.md) and mark the preview in the console and HTML report. Native AD DS testing used one isolated Windows Server 2022 domain controller. Entra responses were simulated.
+
 ## 6.2.0 | 2026-12-27
 
 - Append user, application and resource IDs, interaction status, status details and any returned user agent to the sign-in CSV. Preserve missing values without inferring a client or changing permissions.

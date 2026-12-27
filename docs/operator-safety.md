@@ -1,4 +1,8 @@
-# v6.2 operator guide
+# v6.3 operator guide
+
+## AD/Entra preview
+
+**Live Entra validation is pending.** Evaluate **6 → 12** in Audit mode using the [offline walkthrough](hybrid.md). Decline Graph lookup and leave the computer name blank to keep the run offline. For a separate authorized lab, confirm the selected tenant, object ID and synchronized SID independently. Review source coverage and conflicting records before interpreting the timeline.
 
 ## Comparing sign-in evidence
 

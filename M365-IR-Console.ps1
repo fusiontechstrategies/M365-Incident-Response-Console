@@ -1,6 +1,6 @@
 <#PSScriptInfo
 
-.VERSION 6.2.0
+.VERSION 6.3.0
 
 .GUID 3d49185d-e43b-4ad0-8b87-78629275d00f
 
@@ -25,7 +25,7 @@
 .EXTERNALSCRIPTDEPENDENCIES
 
 .RELEASENOTES
-Adds sign-in identifiers, interaction status, status detail and available user agent data to identity exports. Updates CSV handling for PowerShell 7.7.
+Adds an Audit-only AD/Entra timeline in menu 6, option 12. This feature is in preview pending live Entra validation. Start with the offline example.
 
 .PRIVATEDATA
 
@@ -112,7 +112,7 @@ Adds sign-in identifiers, interaction status, status detail and available user a
     .\M365-IR-Console.ps1 -OfflineSelfTest
 
 .NOTES
-    Version: 6.2.0
+    Version: 6.3.0
     Target runtime: PowerShell 7.6+
     Tested runtime: PowerShell 7.7.0
     License: MIT
@@ -153,7 +153,7 @@ Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'Continue'
 
-$script:IRVersion = [version]'6.2.0'
+$script:IRVersion = [version]'6.3.0'
 $script:IRMinimumPowerShell = [version]'7.6.0'
 $script:IRScriptPath = $PSCommandPath
 $script:IRModuleCatalog = [ordered]@{
@@ -4947,6 +4947,7 @@ function ConvertTo-IRHybridHtml {
     $report = $script:IR.Results['Hybrid']
     if (!$report) { return }
     '<h2>Hybrid identity timeline</h2>'
+    '<p class="Warning"><strong>AD/Entra preview.</strong> Live Entra validation is pending. Verify results against the original records.</p>'
     '<p>' + (ConvertTo-IRHtml "$($report.Identity.UPN) | $($report.Identity.Binding) | $($report.StartUtc) to $($report.EndExclusiveUtc) exclusive | $($report.Events.Count) unique events") + '</p>'
     '<p>Missing sources: ' + (ConvertTo-IRHtml ($report.Missing -join ', ')) + '</p>'
     '<p>Latest collection only. Check source coverage and the full Hybrid JSON. A shared address, caller or time does not prove common control. Name matches are provisional.</p>'
@@ -7332,7 +7333,7 @@ function Show-IRIdentityMenu {
         Write-IRConsole -Message '  9. Remove selected Exchange device partnership'
         Write-IRConsole -Message ' 10. Delete selected Intune managed-device record'
         Write-IRConsole -Message ' 11. Export complete identity investigation'
-        Write-IRConsole -Message ' 12. Correlate Windows and Entra evidence (Audit only)'
+        Write-IRConsole -Message ' 12. Correlate Windows and Entra evidence (AD/Entra preview, Audit only)'
         Write-IRConsole -Message '  0. Back'
         switch (Read-Host 'Select') {
             '1' { Invoke-IRMenuAction -Name 'OAuth grants' -Operation { Get-IROAuthGrant } }
@@ -7379,6 +7380,7 @@ function Show-IRIdentityMenu {
             '12' {
                 Invoke-IRMenuAction -Name 'Hybrid identity investigation' -Operation {
                     if ($script:IR.Mode -ne 'Audit') { throw 'Start a separate Audit case.' }
+                    Write-IRWarn 'AD/Entra preview. Live Entra validation is pending. Use isolated test data and verify results against the original records.'
                     $planPath = Read-IRText -Prompt 'Reviewed local JSON plan path (without quotes)'
                     $online = Read-IRYesNo -Prompt 'Look up the selected identity in Graph and verify any supplied snapshot?'
                     $computer = Read-IRText -Prompt 'One authorized Windows computer for a Security log read (Enter for files only)' -AllowEmpty
